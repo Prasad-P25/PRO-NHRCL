@@ -66,7 +66,10 @@ Frontend tests in `frontend/src/**/*.{test,spec}.{ts,tsx}`, backend tests in `ba
 
 **Core Tables:**
 - `projects` - Client projects (code, name, client_name, location, status)
-- `packages` - Sites within projects (project_id FK, code, name, contractor_name)
+- `project_sections` - Sections of a project (migrations 019-020): code, name, `contractor_name` (ONE contractor per section), `checklist_types` TEXT[] (default standards required; NULL/empty = all). See "Sections" below.
+- `packages` - Sites within projects (project_id FK, optional `section_id` FK, code, name, contractor_name = optional override of the section's, `checklist_types` = optional override of the section's standards). Codes are unique PER SECTION (partial unique indexes), or per project when unsectioned.
+- `user_section_assignments` - user ↔ whole section (migration 020); folded into `req.user.packageIds` live, so future packages are covered.
+- `package_audit_frequencies` - (package, checklist_type) → Quarterly / Half-yearly / Yearly (migration 021). `projects.fy_start_month` (1–12, default 4 = Apr) sets where the year starts.
 - `users` - Auth & profile (email, password_hash, role_id FK, package_id FK = primary/legacy package, reset_token)
 - `roles` - 6 roles with JSONB permissions
 - `user_project_assignments` - Many-to-many user↔project with is_default flag
@@ -198,7 +201,8 @@ All routes under `/api/v1/`. Health check at `/health`.
 | | POST /responses/:id/evidence |
 | **audit-categories** | CRUD categories, sections, items |
 | **capa** | CRUD, GET /analytics, POST /:id/close; client rectification (/my-corrections, /:id/rectification-evidence, /:id/submit-rectification, /review-queue, /:id/review) |
-| **followups** | GET/POST /packages/:id/followups (list/start round), GET /followups/:roundId, POST /:roundId/corrections/:capaId (outcome), POST /:roundId/corrections/:capaId/photo, POST /:roundId/complete; GET /packages/:id/close-out-report (Phase 3 .docx) |
+| **followups** | GET /packages/:id/followup-audits (the package's audits/periods with NCs), GET/POST /audits/:id/followups (list/start round — PER AUDIT since migration 021), GET /followups/:roundId, POST /:roundId/corrections/:capaId (outcome), POST /:roundId/corrections/:capaId/photo, POST /:roundId/complete; GET /audits/:id/close-out-report (Phase 3 .docx) |
+| **sections** | GET /sections (current project), POST / PUT /:id / DELETE /:id (Super Admin + PMC Head; delete refused while it has packages) |
 | **kpi** | GET /indicators, /summary, /trends, CRUD /entries |
 | **dashboard** | GET /overview, /project-comparison, /package/:id, /kpi-summary |
 | **maturity** | GET /model, CRUD assessments, PUT /:id/responses, POST /:id/submit |
@@ -258,7 +262,7 @@ Draft → In Progress → Pending Review → Approved (locked)
   written observation** (section + item no. + checkpoint), since a photo-only NC is still valid
   to submit — it's a heads-up to fill blanks, not a block.
 - On approve: sets `locked_at` timestamp, no further edits allowed
-- Audit number format: `AUD-{PACKAGE_CODE}-{YEAR}-{SEQ}`
+- Audit number format: `AUD-{PACKAGE_CODE}-{YEAR}-{SEQ}`, or `AUD-{SECTION}-{PACKAGE}-{YEAR}-{SEQ}` for a package inside a section (codes repeat across sections). Existing numbers never change.
 - Response save (`saveAuditResponses`, `POST /audits/:id/responses`) writes the whole batch in ONE
   transaction and **skips responses whose `auditItemId` isn't a valid item for this audit** (master
   item, or this audit's own custom point) — returns `savedCount` + `skippedCount`. Without the skip,
@@ -480,6 +484,44 @@ site checklist) and **ISO 9001:2015 (Quality)** ship now; ISO 45001/14001 are ch
   were reconstructed from the ISO 14001:2015 standard (the source PDF pages 5-6 were image-only and
   didn't extract) — clauses 4-9.1 are from the client PDF. To add another standard: extend
   `seed-iso-checklists.ts` (or copy the pattern) with its data — nothing else needed.
+
+### Sections (Project → Section → Package) — migrations 019-020 [shipped 2026-09-29]
+Real jobs (metro, roads, data centres, high-rise, oil rigs …) are ONE project split into parts, each
+given to ONE contractor; previously the client created a separate project per contractor. The UI word
+is always **"Section"** (the user asked to keep it; no km/area field — removed on request).
+- **Section** = code + name + **contractor** + **standards required** (default for its packages).
+  Packages live inside a section and the **same package codes repeat in every section**.
+- **Contractor shown** = package's own contractor if set, else the section's (`contractorDisplay`).
+- **Standards**: effective = package override → section default → all. Enforced server-side in
+  `createAudit` and programme create (`utils/checklistTypes.ts` `assertChecklistTypeAllowed`,
+  400; NOT exempt for Super Admin — it's a contract rule). New Audit/Programme pickers show only these.
+- **Access by section**: User Management → Sections checkboxes. `middleware/auth.ts` unions every
+  package of the user's sections into `req.user.packageIds` on each request (a section with no
+  packages yet → sentinel `-1` so it never means "full access"). Client correction endpoints use
+  `packageIds` (not the single `users.package_id`).
+- **Isolation (contractors now share a project)**: `assertPackageAccess`, `assertCAPAAccess`,
+  follow-up access checks enforce `packageIds` for scoped users; the **Client** role is blocked from
+  dashboard / reports / KPI / maturity routes via `denyRoles('Client')` (project-wide aggregates).
+- UI: Project Settings → Packages → **Manage Sections**; package table grouped by section;
+  package pickers grouped (`lib/sectionGroups.ts`); reports print `S1 / CODE - Name (Contractor)`.
+- PENDING (needs user confirmation of the mapping, backup first): merge the old split projects into
+  sections, and the `-Q2/-Q3` packages (C3-S1-Q2, DPJ-Q3 …) into their base package with periods.
+
+### Repeat audits by period (Quarterly / Half-yearly / Yearly) — migration 021 [shipped 2026-09-29]
+ONE package is audited again every period; previously the client created a new package per quarter
+because follow-ups were per package.
+- Frequency per package **per standard** (package dialog "How often is it audited?"). Year start per
+  project (General tab "Year starts in"; clients differ — Apr = Indian FY, Jan = calendar).
+- `audits.period_frequency / period_index / period_year` (NULL = one-off). Labels: `Q2 FY 2026-27`
+  (Apr start) or `Q2 2026` (Jan start) — `backend/src/utils/periods.ts` (unit-tested) and its copy
+  `frontend/src/lib/periods.ts` (keep in sync).
+- New Audit pre-fills the current period (auditor can change). **One audit per package + standard +
+  period** (409, Super Admin exempt).
+- **Follow-ups + close-out are PER AUDIT**: `followup_rounds.audit_id` NOT NULL, UNIQUE(audit_id,
+  round_no), max 2 rounds per audit. Follow-ups page: Package → **Audit / Period** picker. Close-out
+  file `Close-Out-<sec-pkg>-<period>.docx`. Old package-level follow-up routes were removed.
+- Deploy script for 019-021 in one transaction: `backend/src/database/migrations/deploy-019-021.sql`
+  (idempotent; includes GRANTs). Prod had 0 followup_rounds, so no backfill was needed.
 
 ### Remove Sub-section (bulk RM + restore) — migration 014
 On the audit page, each sub-section header (A, B, C…) has a **Remove** button (auditor/PMC/PM/
