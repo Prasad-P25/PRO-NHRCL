@@ -64,7 +64,7 @@ async function seed() {
       ($1, 'C5', 'Gujarat Corridor South', 'Surat Region', 'NCC Limited'),
       ($1, 'C6', 'Surat Region', 'Surat, Gujarat', 'Dilip Buildcon'),
       ($1, 'C7', 'Ahmedabad Terminal', 'Ahmedabad, Gujarat', 'Shapoorji Pallonji')
-      ON CONFLICT (project_id, code) DO NOTHING
+      ON CONFLICT (project_id, code) WHERE section_id IS NULL DO NOTHING
     `, [defaultProjectId]);
     logger.info('Packages seeded');
 

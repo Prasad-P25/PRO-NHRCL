@@ -14,6 +14,7 @@ import {
   Minus,
   HelpCircle,
   Ban,
+  Lightbulb,
   RotateCcw,
   Pencil,
   Plus,
@@ -23,6 +24,7 @@ import {
   FileImage,
   FileText,
   FileDown,
+  FileSpreadsheet,
   Search,
   AlertTriangle,
   Filter,
@@ -31,6 +33,7 @@ import {
   Menu,
   ThumbsUp,
   ThumbsDown,
+  Eye,
 } from 'lucide-react';
 import { useAuthStore } from '@/store/authStore';
 import { toast } from '@/hooks/use-toast';
@@ -153,6 +156,7 @@ export function AuditExecutionPage() {
   const [isDragOver, setIsDragOver] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [isExportingNC, setIsExportingNC] = useState(false);
+  const [isExportingXlPhotos, setIsExportingXlPhotos] = useState(false);
 
   // Add/edit custom checkpoint dialog state
   const [customDialog, setCustomDialog] = useState<{
@@ -169,6 +173,9 @@ export function AuditExecutionPage() {
   // Search and filter state
   const [searchTerm, setSearchTerm] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'nc' | 'incomplete'>('all');
+  // When set, the checklist shows ONLY these item ids (used by the submit dialog's
+  // "Show these" buttons to jump the auditor straight to the flagged NC items).
+  const [focusItemIds, setFocusItemIds] = useState<number[] | null>(null);
 
   // CAPA summary dialog state
   const [showCapaSummary, setShowCapaSummary] = useState(false);
@@ -180,6 +187,8 @@ export function AuditExecutionPage() {
   const [showMobileSidebar, setShowMobileSidebar] = useState(false);
   // Which item's inline quick-camera is currently uploading (for the per-row spinner).
   const [capturingItemId, setCapturingItemId] = useState<number | null>(null);
+  // Which sub-section is currently being removed/restored (for its button spinner).
+  const [sectionBusyId, setSectionBusyId] = useState<number | null>(null);
 
   const photoInputRef = useRef<HTMLInputElement>(null);
   const documentInputRef = useRef<HTMLInputElement>(null);
@@ -231,32 +240,37 @@ export function AuditExecutionPage() {
   // ad-hoc (custom) checkpoints come separately via auditData.customItems and are
   // merged in below — so the master list here must NOT include custom items.
   const { data: allCategories, isLoading: categoriesLoading } = useQuery({
-    queryKey: ['categories-with-sections'],
+    // Scoped to this audit so its checklist only shows checkpoints effective on or
+    // before the audit's creation date (new checkpoints → new audits only).
+    queryKey: ['categories-with-sections', auditId],
     queryFn: async () => {
-      const response = await auditService.getCategories(true);
+      const response = await auditService.getCategories(true, auditId || undefined);
       return response.data;
     },
+    enabled: auditId > 0,
   });
 
-  // Initialize responses from existing data
+  // Initialize responses from existing data. Re-runs on every refetch (e.g. after a
+  // section remove/restore) and REPLACES local state with the server's — so it must
+  // also handle an empty result (all rows gone) by clearing, not just length > 0,
+  // else a restored-to-empty section would leave stale RM rows in local state.
   useEffect(() => {
-    if (existingResponses && existingResponses.length > 0) {
-      const initialResponses: Record<number, LocalResponse> = {};
-      existingResponses.forEach((resp: any) => {
-        initialResponses[resp.auditItemId] = {
-          auditItemId: resp.auditItemId,
-          responseId: resp.id,
-          status: resp.status as ResponseStatus,
-          observation: resp.observation || '',
-          riskRating: resp.riskRating as RiskRating || null,
-          capaRequired: resp.capaRequired || false,
-          remarks: resp.remarks || '',
-          evidenceCount: resp.evidence?.length || 0,
-          evidence: resp.evidence || [],
-        };
-      });
-      setResponses(initialResponses);
-    }
+    if (!existingResponses) return;
+    const initialResponses: Record<number, LocalResponse> = {};
+    existingResponses.forEach((resp: any) => {
+      initialResponses[resp.auditItemId] = {
+        auditItemId: resp.auditItemId,
+        responseId: resp.id,
+        status: resp.status as ResponseStatus,
+        observation: resp.observation || '',
+        riskRating: resp.riskRating as RiskRating || null,
+        capaRequired: resp.capaRequired || false,
+        remarks: resp.remarks || '',
+        evidenceCount: resp.evidence?.length || 0,
+        evidence: resp.evidence || [],
+      };
+    });
+    setResponses(initialResponses);
   }, [existingResponses]);
 
   // Expand first selected category by default
@@ -480,6 +494,14 @@ export function AuditExecutionPage() {
     );
   }
 
+  // Sub-sections the auditor has removed from this audit (bulk RM). A section id
+  // here → render it greyed/collapsed with a Restore button instead of its items.
+  const removedSectionIds = new Set<number>(((auditData as any).removedSections || []) as number[]);
+
+  // ISO/Quality audits (any non-EHS standard) use ISO finding terminology and add
+  // the OFI (Opportunity for Improvement) mark.
+  const isISO = (((auditData as any).checklistType as string) || 'EHS') !== 'EHS';
+
   // Auditor-added ad-hoc checkpoints for THIS audit, grouped by section.
   const customItems: AuditItem[] = ((auditData as any).customItems || []) as AuditItem[];
   const customBySection = new Map<number, AuditItem[]>();
@@ -569,8 +591,52 @@ export function AuditExecutionPage() {
   const handleStatusChange = (itemId: number, status: ResponseStatus) => {
     updateResponse(itemId, {
       status,
-      riskRating: status === 'NC' ? 'Major' : null,
+      riskRating: status === 'NC' ? 'P2' : null,
     });
+  };
+
+  // ---- Remove / restore a whole sub-section ----
+  // Remove = mark every item in the sub-section RM (excluded from reports). Restore
+  // brings each item back to EXACTLY the status it had before (server snapshot).
+  const handleRemoveSection = async (sectionId: number, sectionName: string) => {
+    if (!auditId) return;
+    if (!confirm(
+      `Remove sub-section "${sectionName}"?\n\nAll its checkpoints will be excluded from this audit (marked Removed). You can Restore it later — answered items come back exactly as they were.`
+    )) return;
+    setSectionBusyId(sectionId);
+    try {
+      await auditService.removeSection(auditId, sectionId);
+      await queryClient.invalidateQueries({ queryKey: ['audit', auditId] });
+      await queryClient.invalidateQueries({ queryKey: ['auditResponses', auditId] });
+      toast({ title: 'Sub-section removed', description: `"${sectionName}" is now excluded from this audit.` });
+    } catch (e: any) {
+      toast({
+        title: 'Could not remove sub-section',
+        description: e?.response?.data?.message || 'Please try again.',
+        variant: 'destructive',
+      });
+    } finally {
+      setSectionBusyId(null);
+    }
+  };
+
+  const handleRestoreSection = async (sectionId: number, sectionName: string) => {
+    if (!auditId) return;
+    setSectionBusyId(sectionId);
+    try {
+      await auditService.restoreSection(auditId, sectionId);
+      await queryClient.invalidateQueries({ queryKey: ['audit', auditId] });
+      await queryClient.invalidateQueries({ queryKey: ['auditResponses', auditId] });
+      toast({ title: 'Sub-section restored', description: `"${sectionName}" is back — items returned to their previous status.` });
+    } catch (e: any) {
+      toast({
+        title: 'Could not restore sub-section',
+        description: e?.response?.data?.message || 'Please try again.',
+        variant: 'destructive',
+      });
+    } finally {
+      setSectionBusyId(null);
+    }
   };
 
   // ---- Add / edit / delete custom (ad-hoc) checkpoints ----
@@ -618,6 +684,15 @@ export function AuditExecutionPage() {
     if (!confirm(`Delete added checkpoint "${item.auditPoint}"?\nThis also removes any response recorded on it.`)) return;
     try {
       await auditService.deleteCustomItem(auditId, item.id);
+      // Drop any local response for the now-deleted checkpoint so auto-save stops
+      // trying to persist a phantom row (its item no longer exists → the save
+      // would otherwise keep sending a stale auditItemId).
+      setResponses((prev) => {
+        if (!(item.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
       await queryClient.invalidateQueries({ queryKey: ['audit', auditId] });
       refetchAudit();
     } catch (e) {
@@ -698,6 +773,18 @@ export function AuditExecutionPage() {
       alert('Failed to export NC report. Please try again.');
     } finally {
       setIsExportingNC(false);
+    }
+  };
+
+  const handleExportNCExcel = async () => {
+    setIsExportingXlPhotos(true);
+    try {
+      await auditService.exportNCExcel(auditId);
+    } catch (error) {
+      console.error('NC Excel export failed:', error);
+      alert('Failed to export NC Excel. Please try again.');
+    } finally {
+      setIsExportingXlPhotos(false);
     }
   };
 
@@ -905,6 +992,60 @@ export function AuditExecutionPage() {
   const effectiveTotal = Math.max(0, totalItems - removedCount);
   const completedCount = Object.values(responses).filter((r) => r.status !== null && r.status !== 'RM').length;
   const progress = effectiveTotal > 0 ? (completedCount / effectiveTotal) * 100 : 0;
+  // Map an NC risk rating to its P1/P2 level (legacy Critical/High → P1). Used by
+  // both the progress-bar counters and the per-row NC badge so they always agree.
+  const riskLevel = (rr?: string | null): 'P1' | 'P2' =>
+    ['P1', 'Critical', 'High'].includes(String(rr)) ? 'P1' : 'P2';
+
+  // Live count of Non-Compliance points raised so far, split by priority (P1/P2),
+  // shown in the progress bar so auditors see the running totals at a glance.
+  const ncResponses = Object.values(responses).filter((r) => r.status === 'NC');
+  const ncTotal = ncResponses.length;
+  const p1Total = ncResponses.filter((r) => riskLevel(r.riskRating) === 'P1').length;
+  const p2Total = ncTotal - p1Total;
+
+  // Every NC must have a written observation (a photo is optional). List the NC
+  // items still missing an observation so the auditor can jump straight to them;
+  // submit is blocked until they're all filled (matches the backend guard).
+  const ncNoObservation = categories.flatMap((cat) =>
+    cat.sections.flatMap((sec: any) =>
+      (sec.items || [])
+        .filter((item: AuditItem) => {
+          const r = responses[item.id];
+          return r?.status === 'NC' && !(r.observation && r.observation.trim());
+        })
+        .map((item: AuditItem) => ({
+          itemId: item.id,
+          label: `${sec.name} - Item ${item.srNo}`,
+          auditPoint: item.auditPoint,
+        }))
+    )
+  );
+
+  // Filter the checklist down to just the given item ids and jump there:
+  // expand exactly the categories/sections that hold them, clear search, and
+  // close the submit dialog. Used by the dialog's "Show these" buttons.
+  const focusOnItems = (ids: number[]) => {
+    const idSet = new Set(ids);
+    const catIds: number[] = [];
+    const secIds: number[] = [];
+    categories.forEach((cat) => {
+      let catHas = false;
+      cat.sections.forEach((sec: any) => {
+        if ((sec.items || []).some((it: AuditItem) => idSet.has(it.id))) {
+          secIds.push(sec.id);
+          catHas = true;
+        }
+      });
+      if (catHas) catIds.push(cat.id);
+    });
+    setFocusItemIds(ids);
+    setFilterMode('all');
+    setSearchTerm('');
+    setExpandedCategories(catIds);
+    setExpandedSections(secIds);
+    setShowSubmitConfirm(false);
+  };
   // Auditors can add/edit/remove ad-hoc checkpoints only while the audit is open.
   const canEditItems = auditData.status !== 'Approved' && auditData.status !== 'Pending Review';
 
@@ -944,16 +1085,21 @@ export function AuditExecutionPage() {
     );
   };
 
-  // Legend for auditors
+  // Legend for auditors (wording adapts to EHS vs ISO/Quality audits)
   const StatusLegend = () => (
     <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
       <span className="font-medium text-foreground">Quick Guide:</span>
       <span className="flex items-center gap-1">
-        <Check className="h-3 w-3 text-green-600" /> C = Compliant
+        <Check className="h-3 w-3 text-green-600" /> C = {isISO ? 'Conforming' : 'Compliant'}
       </span>
       <span className="flex items-center gap-1">
-        <X className="h-3 w-3 text-red-600" /> NC = Non-Compliant
+        <X className="h-3 w-3 text-red-600" /> NC = {isISO ? 'Nonconformity' : 'Non-Compliant'}
       </span>
+      {isISO && (
+        <span className="flex items-center gap-1">
+          <Lightbulb className="h-3 w-3 text-sky-600" /> OFI = Opportunity for Improvement
+        </span>
+      )}
       <span className="flex items-center gap-1">
         <Minus className="h-3 w-3 text-gray-600" /> NA = Not Applicable
       </span>
@@ -999,6 +1145,11 @@ export function AuditExecutionPage() {
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-xl font-bold">{auditData.auditNumber}</h1>
+              {isISO && (
+                <Badge variant="secondary" className="bg-sky-600/15 text-sky-700 dark:text-sky-300">
+                  {(auditData as any).checklistType}
+                </Badge>
+              )}
               {auditData.status && (
                 <Badge variant={
                   auditData.status === 'Approved' ? 'compliant' :
@@ -1011,8 +1162,13 @@ export function AuditExecutionPage() {
               )}
             </div>
             <p className="text-sm text-muted-foreground">
-              Package: {auditData.package?.code} - {auditData.package?.name}
+              Package: {auditData.package?.sectionCode ? `${auditData.package.sectionCode} / ` : ''}{auditData.package?.code} - {auditData.package?.name}{auditData.package?.contractorDisplay ? ` · ${auditData.package.contractorDisplay}` : ''}{auditData.periodLabel ? ` · ${auditData.periodLabel}` : ''}
             </p>
+            {isISO && ((auditData as any).auditCriteria || (auditData as any).auditee || (auditData as any).department) && (
+              <p className="text-xs text-muted-foreground mt-0.5">
+                {[(auditData as any).auditCriteria, (auditData as any).auditee, (auditData as any).department].filter(Boolean).join(' · ')}
+              </p>
+            )}
           </div>
         </div>
         <div className="grid grid-cols-3 gap-2 sm:flex sm:flex-wrap sm:items-center">
@@ -1028,6 +1184,14 @@ export function AuditExecutionPage() {
               <FileDown className="mr-2 h-4 w-4" />
             )}
             Word
+          </Button>
+          <Button variant="outline" className="w-full sm:w-auto" onClick={handleExportNCExcel} disabled={isExportingXlPhotos}>
+            {isExportingXlPhotos ? (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            ) : (
+              <FileSpreadsheet className="mr-2 h-4 w-4" />
+            )}
+            Excel
           </Button>
           <Button variant="default" className="w-full sm:w-auto bg-orange-600 hover:bg-orange-700" onClick={handleExportNCReport} disabled={isExportingNC}>
             {isExportingNC ? (
@@ -1091,13 +1255,25 @@ export function AuditExecutionPage() {
         </div>
       </div>
 
-      {/* Progress */}
-      <Card>
+      {/* Progress — sticky under the fixed 64px header so progress %, NC count and
+          save status stay visible while scrolling the long checklist. */}
+      <Card className="sticky top-16 z-20 shadow-sm">
         <CardContent className="py-4">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-medium">
-              Progress: {completedCount}/{effectiveTotal}{removedCount > 0 ? ` (${removedCount} removed)` : ''}
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-medium">
+                {isISO ? 'Conformance' : 'Progress'}: {completedCount}/{effectiveTotal}{removedCount > 0 ? ` (${removedCount} removed)` : ''}
+              </span>
+              <span className="inline-flex items-center rounded-full bg-destructive/10 px-2 py-0.5 text-xs font-semibold text-destructive">
+                NC: {ncTotal}
+              </span>
+              <span className="inline-flex items-center rounded-full bg-red-100 px-2 py-0.5 text-xs font-semibold text-red-700">
+                P1: {p1Total}
+              </span>
+              <span className="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-700">
+                P2: {p2Total}
+              </span>
+            </div>
             <span className="text-sm text-muted-foreground">
               {Math.round(progress)}%
             </span>
@@ -1179,27 +1355,27 @@ export function AuditExecutionPage() {
             {/* Filter buttons */}
             <div className="flex gap-1">
               <Button
-                variant={filterMode === 'all' ? 'default' : 'outline'}
+                variant={filterMode === 'all' && !focusItemIds ? 'default' : 'outline'}
                 size="sm"
                 className="flex-1 h-7 text-xs"
-                onClick={() => setFilterMode('all')}
+                onClick={() => { setFocusItemIds(null); setFilterMode('all'); }}
               >
                 All
               </Button>
               <Button
-                variant={filterMode === 'nc' ? 'destructive' : 'outline'}
+                variant={filterMode === 'nc' && !focusItemIds ? 'destructive' : 'outline'}
                 size="sm"
                 className="flex-1 h-7 text-xs"
-                onClick={() => setFilterMode('nc')}
+                onClick={() => { setFocusItemIds(null); setFilterMode('nc'); }}
               >
                 <X className="h-3 w-3 mr-1" />
                 NC
               </Button>
               <Button
-                variant={filterMode === 'incomplete' ? 'secondary' : 'outline'}
+                variant={filterMode === 'incomplete' && !focusItemIds ? 'secondary' : 'outline'}
                 size="sm"
                 className="flex-1 h-7 text-xs"
-                onClick={() => setFilterMode('incomplete')}
+                onClick={() => { setFocusItemIds(null); setFilterMode('incomplete'); }}
               >
                 <Filter className="h-3 w-3 mr-1" />
                 Open
@@ -1244,6 +1420,21 @@ export function AuditExecutionPage() {
 
         {/* Main Content */}
         <div className="lg:col-span-3 space-y-4">
+          {focusItemIds && (
+            <div className="flex items-center justify-between rounded-md border border-blue-300 bg-blue-50 px-3 py-2 text-sm">
+              <span className="font-medium text-blue-800">
+                Showing {focusItemIds.length} flagged item(s) that need attention
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() => setFocusItemIds(null)}
+              >
+                Show all items
+              </Button>
+            </div>
+          )}
           {categories
             .filter((cat) => expandedCategories.includes(cat.id))
             .map((category) => (
@@ -1259,23 +1450,70 @@ export function AuditExecutionPage() {
                       No items in this category yet. Run database seed to populate audit items.
                     </p>
                   ) : (
-                    category.sections.map((section) => (
-                      <div key={section.id} className="border rounded-lg">
-                        <button
-                          onClick={() => toggleSection(section.id)}
-                          className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-muted/50"
-                        >
-                          <span className="font-medium">
-                            {section.code}. {section.name}
-                          </span>
-                          {expandedSections.includes(section.id) ? (
-                            <ChevronDown className="h-4 w-4" />
-                          ) : (
-                            <ChevronRight className="h-4 w-4" />
+                    category.sections.map((section) => {
+                      const isRemoved = removedSectionIds.has(section.id);
+                      const isSectionBusy = sectionBusyId === section.id;
+                      const sectionItemCount = (section.items || []).length;
+                      return (
+                      <div key={section.id} className={cn('border rounded-lg', isRemoved && 'bg-muted/30')}>
+                        <div className="flex w-full items-center gap-2 px-4 py-3">
+                          <button
+                            onClick={() => !isRemoved && toggleSection(section.id)}
+                            disabled={isRemoved}
+                            className={cn(
+                              'flex flex-1 items-center justify-between gap-2 text-left min-w-0',
+                              !isRemoved && 'hover:opacity-80'
+                            )}
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <span className={cn('font-medium', isRemoved && 'line-through text-muted-foreground')}>
+                                {section.code}. {section.name}
+                              </span>
+                              {isRemoved && (
+                                <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                  Removed — {sectionItemCount} excluded
+                                </span>
+                              )}
+                            </span>
+                            {!isRemoved && (expandedSections.includes(section.id) ? (
+                              <ChevronDown className="h-4 w-4 shrink-0" />
+                            ) : (
+                              <ChevronRight className="h-4 w-4 shrink-0" />
+                            ))}
+                          </button>
+                          {canEditItems && (
+                            isRemoved ? (
+                              <Button
+                                variant="outline" size="sm" className="shrink-0"
+                                disabled={isSectionBusy}
+                                onClick={() => handleRestoreSection(section.id, section.name)}
+                                title="Restore this sub-section into the audit"
+                              >
+                                {isSectionBusy ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <><RotateCcw className="h-3.5 w-3.5 mr-1" /> Restore</>
+                                )}
+                              </Button>
+                            ) : (
+                              <Button
+                                variant="ghost" size="sm"
+                                className="shrink-0 text-muted-foreground hover:text-foreground"
+                                disabled={isSectionBusy}
+                                onClick={() => handleRemoveSection(section.id, section.name)}
+                                title="Remove this whole sub-section from the audit"
+                              >
+                                {isSectionBusy ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <><Ban className="h-3.5 w-3.5 mr-1" /> Remove</>
+                                )}
+                              </Button>
+                            )
                           )}
-                        </button>
+                        </div>
 
-                        {expandedSections.includes(section.id) && (
+                        {!isRemoved && expandedSections.includes(section.id) && (
                           <div className="border-t">
                             {(section.items || [])
                               .filter((item) => {
@@ -1288,6 +1526,8 @@ export function AuditExecutionPage() {
                                     String(item.srNo).includes(search);
                                   if (!matchesSearch) return false;
                                 }
+                                // "Show these" focus mode: only the flagged items
+                                if (focusItemIds && !focusItemIds.includes(item.id)) return false;
                                 // Apply status filter
                                 const response = getResponse(item.id);
                                 if (filterMode === 'nc' && response.status !== 'NC') return false;
@@ -1334,12 +1574,16 @@ export function AuditExecutionPage() {
                                           </div>
                                         )}
                                       </div>
-                                      <Badge
-                                        variant={item.priority === 'P1' ? 'destructive' : 'secondary'}
-                                        className="shrink-0"
-                                      >
-                                        {item.priority}
-                                      </Badge>
+                                      {/* Risk badge — only on NC rows, reflecting the auditor's
+                                          P1/P2 risk (not the checkpoint's built-in priority). */}
+                                      {response.status === 'NC' && (
+                                        <Badge
+                                          variant={riskLevel(response.riskRating) === 'P1' ? 'destructive' : 'secondary'}
+                                          className="shrink-0"
+                                        >
+                                          {riskLevel(response.riskRating)}
+                                        </Badge>
+                                      )}
                                     </div>
                                   </div>
 
@@ -1359,7 +1603,7 @@ export function AuditExecutionPage() {
                                         <StatusButton
                                           itemId={item.id}
                                           status="C"
-                                          label="Compliant"
+                                          label={isISO ? 'Conforming' : 'Compliant'}
                                           shortLabel="C"
                                           icon={Check}
                                           activeClass="bg-compliant text-white border-compliant"
@@ -1367,11 +1611,21 @@ export function AuditExecutionPage() {
                                         <StatusButton
                                           itemId={item.id}
                                           status="NC"
-                                          label="Non-Compliant"
+                                          label={isISO ? 'Nonconformity' : 'Non-Compliant'}
                                           shortLabel="NC"
                                           icon={X}
                                           activeClass="bg-non-compliant text-white border-non-compliant"
                                         />
+                                        {isISO && (
+                                          <StatusButton
+                                            itemId={item.id}
+                                            status="OFI"
+                                            label="Opportunity for Improvement (not a failure)"
+                                            shortLabel="OFI"
+                                            icon={Lightbulb}
+                                            activeClass="bg-sky-600 text-white border-sky-600"
+                                          />
+                                        )}
                                         <StatusButton
                                           itemId={item.id}
                                           status="NA"
@@ -1463,7 +1717,8 @@ export function AuditExecutionPage() {
                           </div>
                         )}
                       </div>
-                    ))
+                      );
+                    })
                   )}
                 </CardContent>
               </Card>
@@ -1562,17 +1817,49 @@ export function AuditExecutionPage() {
               <span className="font-medium">{completedCount} / {effectiveTotal}</span>
             </div>
             {effectiveTotal - completedCount > 0 && (
-              <p className="mt-2 text-amber-600">
-                {effectiveTotal - completedCount} item(s) are still not marked. You can still submit,
-                but check them first if that isn’t intended.
+              <p className="mt-2 font-medium text-red-600">
+                {effectiveTotal - completedCount} item(s) are still not marked. You must mark every
+                item before you can submit — use NA/NV if you couldn’t check it, or Remove the ones
+                that don’t apply.
               </p>
             )}
           </div>
+          {ncNoObservation.length > 0 && (
+            <div className="rounded-md border border-red-300 bg-red-50 p-3 text-sm">
+              <p className="font-medium text-red-700">
+                {ncNoObservation.length} NC item(s) have no observation written — add one before submitting:
+              </p>
+              <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+                {ncNoObservation.map((n) => (
+                  <li key={n.itemId} className="text-red-800">
+                    • <span className="font-medium">{n.label}</span>
+                    {n.auditPoint ? <span className="text-red-700/80"> — {n.auditPoint}</span> : null}
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-2 flex items-end justify-between gap-2">
+                <p className="text-xs text-red-700">
+                  Every NC needs a written observation (a photo is optional). Submit is blocked until these are filled.
+                </p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 shrink-0 border-red-300 text-xs text-red-700 hover:bg-red-100"
+                  onClick={() => focusOnItems(ncNoObservation.map((n) => n.itemId))}
+                >
+                  <Eye className="mr-1 h-3.5 w-3.5" /> Show these {ncNoObservation.length}
+                </Button>
+              </div>
+            </div>
+          )}
           <DialogFooter>
             <Button variant="ghost" onClick={() => setShowSubmitConfirm(false)} disabled={submitMutation.isPending}>
               Cancel
             </Button>
-            <Button onClick={() => { setShowSubmitConfirm(false); handleSubmit(); }} disabled={submitMutation.isPending}>
+            <Button
+              onClick={() => { setShowSubmitConfirm(false); handleSubmit(); }}
+              disabled={submitMutation.isPending || effectiveTotal - completedCount > 0 || ncNoObservation.length > 0}
+            >
               <Send className="mr-2 h-4 w-4" /> Yes, submit
             </Button>
           </DialogFooter>
@@ -1627,10 +1914,8 @@ export function AuditExecutionPage() {
                         <SelectValue placeholder="Select risk" />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="Critical">Critical</SelectItem>
-                        <SelectItem value="Major">Major</SelectItem>
-                        <SelectItem value="Minor">Minor</SelectItem>
-                        <SelectItem value="Observation">Observation</SelectItem>
+                        <SelectItem value="P1">P1 (High priority)</SelectItem>
+                        <SelectItem value="P2">P2 (Low priority)</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>

@@ -43,6 +43,9 @@ export function ClientCorrectionsPage() {
   });
 
   const corrections = data || [];
+  // A section-assigned client can have several packages (same codes repeat per section).
+  const pkgKey = (c: { sectionCode?: string | null; packageCode: string }) => `${c.sectionCode ?? ''}/${c.packageCode}`;
+  const multiPackage = new Set(corrections.map(pkgKey)).size > 1;
   const openCount = corrections.filter(
     (c) => c.status !== 'Closed' && c.rectificationStatus !== 'Approved' && c.rectificationStatus !== 'Submitted'
   ).length;
@@ -134,7 +137,9 @@ export function ClientCorrectionsPage() {
       <div>
         <h1 className="text-xl font-bold sm:text-2xl">Items to Fix</h1>
         <p className="text-sm text-muted-foreground">
-          {corrections.length > 0 ? corrections[0].packageName : 'Your package'} — upload a photo of each fix, then submit for review.
+          {multiPackage
+            ? `${new Set(corrections.map(pkgKey)).size} packages`
+            : corrections.length > 0 ? corrections[0].packageName : 'Your package'} — upload a photo of each fix, then submit for review.
         </p>
       </div>
 
@@ -164,7 +169,15 @@ export function ClientCorrectionsPage() {
                 <CardTitle className="text-base">{c.capaNumber}</CardTitle>
                 <StatusBadge c={c} />
               </div>
-              <p className="text-xs text-muted-foreground">{c.auditNumber} · {c.auditPoint}</p>
+              {multiPackage && (
+                <p className="text-xs font-medium">
+                  {c.sectionCode ? `${c.sectionCode} / ` : ''}{c.packageCode} — {c.packageName}
+                </p>
+              )}
+              <p className="text-xs text-muted-foreground">
+                {c.periodLabel ? <span className="mr-1 rounded bg-sky-600/15 px-1.5 py-0.5 font-medium text-sky-700 dark:text-sky-300">{c.periodLabel}</span> : null}
+                {c.auditNumber} · {c.auditPoint}
+              </p>
             </CardHeader>
             <CardContent className="space-y-4">
               <div>

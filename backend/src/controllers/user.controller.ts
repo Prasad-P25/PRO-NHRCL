@@ -35,6 +35,96 @@ const ensureProjectAssignmentForPackage = async (
   );
 };
 
+/**
+ * Set the exact set of packages a user is scoped to (migration 011). Replaces any
+ * existing assignments. An empty list clears scoping → the user becomes a full/
+ * multi-package auditor (sees all packages in their project). For each package we
+ * also ensure the user is assigned to that package's project so they can log in
+ * and see it. The FIRST package is written back to users.package_id as the
+ * "primary" (kept for display + single-package Client endpoints).
+ */
+const syncPackageAssignments = async (
+  client: PoolClient,
+  userId: number,
+  packageIds: number[]
+) => {
+  const clean = Array.from(new Set((packageIds || []).map(Number).filter((n) => !Number.isNaN(n))));
+
+  await client.query('DELETE FROM user_package_assignments WHERE user_id = $1', [userId]);
+  for (const pkgId of clean) {
+    await client.query(
+      `INSERT INTO user_package_assignments (user_id, package_id)
+       VALUES ($1, $2) ON CONFLICT (user_id, package_id) DO NOTHING`,
+      [userId, pkgId]
+    );
+    await ensureProjectAssignmentForPackage(client, userId, pkgId);
+  }
+
+  // Keep the legacy single column in sync as the primary package.
+  await client.query('UPDATE users SET package_id = $1 WHERE id = $2', [clean[0] ?? null, userId]);
+  return clean;
+};
+
+/**
+ * Set the exact set of SECTIONS a user is assigned to (migration 020). A section
+ * assignment grants every package in that section — including packages added later —
+ * because middleware/auth.ts resolves the section's packages into packageIds live.
+ * Also ensures the user is assigned to each section's project so they can see it.
+ */
+const syncSectionAssignments = async (
+  client: PoolClient,
+  userId: number,
+  sectionIds: number[]
+) => {
+  const clean = Array.from(new Set((sectionIds || []).map(Number).filter((n) => !Number.isNaN(n))));
+
+  await client.query('DELETE FROM user_section_assignments WHERE user_id = $1', [userId]);
+  for (const sectionId of clean) {
+    const sec = await client.query('SELECT project_id FROM project_sections WHERE id = $1', [sectionId]);
+    if (sec.rows.length === 0) continue;
+    await client.query(
+      `INSERT INTO user_section_assignments (user_id, section_id)
+       VALUES ($1, $2) ON CONFLICT (user_id, section_id) DO NOTHING`,
+      [userId, sectionId]
+    );
+    const hasDefault = await client.query(
+      'SELECT 1 FROM user_project_assignments WHERE user_id = $1 AND is_default = true',
+      [userId]
+    );
+    await client.query(
+      `INSERT INTO user_project_assignments (user_id, project_id, is_default)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (user_id, project_id) DO NOTHING`,
+      [userId, sec.rows[0].project_id, hasDefault.rows.length === 0]
+    );
+  }
+  return clean;
+};
+
+const resolveSectionIds = (body: any): number[] =>
+  Array.isArray(body.sectionIds)
+    ? body.sectionIds.map(Number).filter((n: number) => !Number.isNaN(n))
+    : [];
+
+// Subquery used by the user list/detail: the user's assigned sections.
+const SECTIONS_JSON = `(SELECT COALESCE(json_agg(json_build_object('id', ps.id, 'code', ps.code, 'name', ps.name, 'contractorName', ps.contractor_name) ORDER BY ps.display_order, ps.code), '[]')
+             FROM user_section_assignments usa JOIN project_sections ps ON usa.section_id = ps.id
+            WHERE usa.user_id = u.id) AS sections_json`;
+
+/**
+ * Normalize the package input from a request body. Accepts the new `packageIds`
+ * array and the legacy single `packageId`, so old callers keep working.
+ */
+const resolvePackageIds = (body: any): number[] => {
+  if (Array.isArray(body.packageIds)) {
+    return body.packageIds.map(Number).filter((n: number) => !Number.isNaN(n));
+  }
+  if (body.packageId !== undefined && body.packageId !== null && body.packageId !== '') {
+    return [Number(body.packageId)];
+  }
+  return [];
+};
+
 export class UserController {
   getProfile = async (req: AuthRequest, res: Response, next: NextFunction) => {
     try {
@@ -138,7 +228,11 @@ export class UserController {
       );
 
       let query = `
-        SELECT u.*, r.name as role_name, p.code as package_code, p.name as package_name
+        SELECT u.*, r.name as role_name, p.code as package_code, p.name as package_name,
+          (SELECT COALESCE(json_agg(json_build_object('id', pk.id, 'code', pk.code, 'name', pk.name) ORDER BY pk.code), '[]')
+             FROM user_package_assignments upa JOIN packages pk ON upa.package_id = pk.id
+            WHERE upa.user_id = u.id) AS packages_json,
+          ${SECTIONS_JSON}
         ${baseFrom} ${whereClause}
       `;
 
@@ -167,6 +261,10 @@ export class UserController {
                 name: user.package_name,
               }
             : null,
+          packages: user.packages_json || [],
+          packageIds: (user.packages_json || []).map((p: any) => p.id),
+          sections: user.sections_json || [],
+          sectionIds: (user.sections_json || []).map((s: any) => s.id),
           isActive: user.is_active,
           lastLogin: user.last_login,
           createdAt: user.created_at,
@@ -188,7 +286,8 @@ export class UserController {
         return res.status(400).json({ success: false, errors: errors.array() });
       }
 
-      const { email, password, name, roleId, packageId, phone } = req.body;
+      const { email, password, name, roleId, phone } = req.body;
+      const packageIds = resolvePackageIds(req.body);
 
       // Check if email exists
       const existingUser = await db.query('SELECT id FROM users WHERE email = $1', [email]);
@@ -203,13 +302,13 @@ export class UserController {
           `INSERT INTO users (email, password_hash, name, role_id, package_id, phone)
            VALUES ($1, $2, $3, $4, $5, $6)
            RETURNING id, email, name, role_id, package_id, is_active, created_at`,
-          [email, passwordHash, name, roleId, packageId || null, phone || null]
+          [email, passwordHash, name, roleId, packageIds[0] ?? null, phone || null]
         );
         const user = result.rows[0];
-        // Auto-assign the package's project so the user can actually log in and see it
-        if (packageId) {
-          await ensureProjectAssignmentForPackage(client, user.id, packageId);
-        }
+        // Record the full package-scope set (+ auto-assign each package's project
+        // so the user can actually log in and see them).
+        await syncPackageAssignments(client, user.id, packageIds);
+        await syncSectionAssignments(client, user.id, resolveSectionIds(req.body));
         return user;
       });
 
@@ -227,7 +326,11 @@ export class UserController {
       const { id } = req.params;
 
       const result = await db.query(
-        `SELECT u.*, r.name as role_name, p.code as package_code, p.name as package_name
+        `SELECT u.*, r.name as role_name, p.code as package_code, p.name as package_name,
+          (SELECT COALESCE(json_agg(json_build_object('id', pk.id, 'code', pk.code, 'name', pk.name) ORDER BY pk.code), '[]')
+             FROM user_package_assignments upa JOIN packages pk ON upa.package_id = pk.id
+            WHERE upa.user_id = u.id) AS packages_json,
+          ${SECTIONS_JSON}
          FROM users u
          JOIN roles r ON u.role_id = r.id
          LEFT JOIN packages p ON u.package_id = p.id
@@ -260,6 +363,10 @@ export class UserController {
                 name: user.package_name,
               }
             : null,
+          packages: user.packages_json || [],
+          packageIds: (user.packages_json || []).map((p: any) => p.id),
+          sections: user.sections_json || [],
+          sectionIds: (user.sections_json || []).map((s: any) => s.id),
           isActive: user.is_active,
           lastLogin: user.last_login,
           createdAt: user.created_at,
@@ -273,23 +380,28 @@ export class UserController {
   updateUser = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { id } = req.params;
-      const { name, roleId, packageId, phone, isActive } = req.body;
+      const { name, roleId, phone, isActive } = req.body;
+      // Only touch package scoping when the caller actually sent package info —
+      // e.g. a plain activate/deactivate toggle must NOT wipe the assignments.
+      const hasPackageField = 'packageIds' in req.body || 'packageId' in req.body;
 
       await db.transaction(async (client) => {
         await client.query(
           `UPDATE users SET
            name = COALESCE($1, name),
            role_id = COALESCE($2, role_id),
-           package_id = $3,
-           phone = COALESCE($4, phone),
-           is_active = COALESCE($5, is_active),
+           phone = COALESCE($3, phone),
+           is_active = COALESCE($4, is_active),
            updated_at = CURRENT_TIMESTAMP
-           WHERE id = $6`,
-          [name, roleId, packageId || null, phone, isActive, id]
+           WHERE id = $5`,
+          [name, roleId, phone, isActive, id]
         );
-        // Keep project access in sync when a package is assigned via edit
-        if (packageId) {
-          await ensureProjectAssignmentForPackage(client, parseInt(id, 10), packageId);
+        // Replace the full package-scope set (+ sync project access + primary column)
+        if (hasPackageField) {
+          await syncPackageAssignments(client, parseInt(id, 10), resolvePackageIds(req.body));
+        }
+        if ('sectionIds' in req.body) {
+          await syncSectionAssignments(client, parseInt(id, 10), resolveSectionIds(req.body));
         }
       });
 

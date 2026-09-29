@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import { body } from 'express-validator';
 import { AuditController } from '../controllers/audit.controller';
+import { FollowupController } from '../controllers/followup.controller';
+import { followupRoles } from './followup.routes';
 import { authenticate, authorize } from '../middleware/auth';
 import { uploadLimiter } from '../middleware/rateLimiter';
 import multer from 'multer';
@@ -9,6 +11,7 @@ import crypto from 'crypto';
 
 const router = Router();
 const auditController = new AuditController();
+const followupController = new FollowupController();
 
 // Roles allowed to create/modify audits and responses
 const auditWriteRoles = ['Super Admin', 'PMC Head', 'Package Manager', 'Auditor'] as const;
@@ -59,9 +62,15 @@ router.post(
 
 router.get('/:id', auditController.getAuditById);
 
+// Follow-up rounds (max 2) + NC Close-Out Report, per AUDIT / period (migration 021)
+router.get('/:id/followups', followupController.listRounds);
+router.post('/:id/followups', authorize(...followupRoles), followupController.startRound);
+router.get('/:id/close-out-report', followupController.exportCloseOutReport);
+
 router.get('/:id/export-word', auditController.exportToWord);
 
 router.get('/:id/export-nc-report', auditController.exportNCReport);
+router.get('/:id/export-nc-excel', auditController.exportNCExcel);
 
 router.put('/:id', authorize(...auditWriteRoles), auditController.updateAudit);
 
@@ -86,6 +95,10 @@ router.post(
 router.get('/:id/responses', auditController.getAuditResponses);
 
 router.post('/:id/responses', authorize(...auditWriteRoles), auditController.saveAuditResponses);
+
+// Remove / restore a whole sub-section (bulk RM + Option-A restore) — migration 014
+router.post('/:id/sections/:sectionId/remove', authorize(...auditWriteRoles), auditController.removeSection);
+router.post('/:id/sections/:sectionId/restore', authorize(...auditWriteRoles), auditController.restoreSection);
 
 // Ad-hoc (custom) checkpoints added by an auditor during an audit
 router.post('/:id/custom-items', authorize(...auditWriteRoles), auditController.addCustomItem);

@@ -58,7 +58,7 @@ async function migrate() {
         capa_id INTEGER NOT NULL REFERENCES capa(id) ON DELETE CASCADE,
         file_name VARCHAR(255) NOT NULL,
         file_path VARCHAR(500) NOT NULL,
-        file_type VARCHAR(50),
+        file_type VARCHAR(255),
         file_size INTEGER,
         note TEXT,
         uploaded_by INTEGER REFERENCES users(id),

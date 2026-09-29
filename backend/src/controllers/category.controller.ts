@@ -10,14 +10,31 @@ export class CategoryController {
       // Check if sections should be included (for audit execution)
       const includeSections = req.query.includeSections === 'true';
 
+      // Scope categories to a single checklist standard (EHS / ISO9001 / …). An
+      // explicit ?type= wins; when building FOR a specific audit the audit's own
+      // checklist_type is used so an audit only ever shows its standard's checklist.
+      let type: string | null = req.query.type ? String(req.query.type) : null;
+
+      // When building the checklist FOR a specific audit, only include master
+      // checkpoints whose effective_from <= that audit's creation date — so a
+      // checkpoint added later shows in NEW audits only, not older/in-progress ones.
+      const forAuditId = req.query.forAuditId ? parseInt(String(req.query.forAuditId), 10) : null;
+      let auditDate: string | null = null;
+      if (forAuditId) {
+        const a = await db.query(`SELECT created_at::date AS d, checklist_type FROM audits WHERE id = $1`, [forAuditId]);
+        auditDate = a.rows[0]?.d ?? null;
+        if (a.rows[0]?.checklist_type) type = a.rows[0].checklist_type;
+      }
+
       const categoryResult = await db.query(
         `SELECT ac.*,
                 (SELECT COUNT(*) FROM audit_items ai
                  JOIN audit_sections s ON ai.section_id = s.id
                  WHERE s.category_id = ac.id AND ai.is_active = true) as item_count
          FROM audit_categories ac
-         WHERE ac.is_active = true
-         ORDER BY ac.display_order`
+         WHERE ac.is_active = true AND ($1::text IS NULL OR ac.type = $1)
+         ORDER BY ac.display_order`,
+        [type]
       );
 
       if (!includeSections) {
@@ -41,6 +58,10 @@ export class CategoryController {
       // Include sections with items for audit execution
       const categoriesWithSections = await Promise.all(
         categoryResult.rows.map(async (cat) => {
+          // Effective-date filter only applied when building a specific audit's
+          // checklist (forAuditId). Elsewhere (New Audit picker, Checklist Mgmt) all
+          // active master items are returned.
+          const effClause = auditDate ? ' AND ai.effective_from <= $2' : '';
           const sectionsResult = await db.query(
             `SELECT s.*,
                     json_agg(
@@ -59,11 +80,11 @@ export class CategoryController {
              -- that audit) and merged client-side, so including them here too would
              -- double them up / leak one audit's custom points into another.
              LEFT JOIN audit_items ai ON s.id = ai.section_id AND ai.is_active = true
-               AND ai.is_custom = false
+               AND ai.is_custom = false${effClause}
              WHERE s.category_id = $1
              GROUP BY s.id
              ORDER BY s.display_order`,
-            [cat.id]
+            auditDate ? [cat.id, auditDate] : [cat.id]
           );
 
           return {
@@ -91,6 +112,27 @@ export class CategoryController {
       res.json({
         success: true,
         data: categoriesWithSections,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  // List the active checklist standards (EHS, ISO 9001, …) for the New Audit picker.
+  getChecklistTypes = async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await db.query(
+        `SELECT code, name, family, display_order FROM checklist_types
+         WHERE is_active = true ORDER BY display_order, name`
+      );
+      res.json({
+        success: true,
+        data: result.rows.map((r) => ({
+          code: r.code,
+          name: r.name,
+          family: r.family,
+          displayOrder: r.display_order,
+        })),
       });
     } catch (error) {
       next(error);

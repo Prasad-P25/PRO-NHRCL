@@ -10,6 +10,7 @@ export interface Project {
   endDate?: string;
   status: 'Active' | 'Inactive' | 'Completed' | 'Deleted';
   settings?: Record<string, any>;
+  fyStartMonth?: number; // month the client's year starts (1 = Jan, 4 = Apr) — audit periods
   isDefault?: boolean;
   packageCount?: number;
   userCount?: number;
@@ -45,15 +46,39 @@ export type RoleName =
   | 'Contractor'
   | 'Viewer';
 
+// Project Section — optional grouping level between a project and its packages.
+export interface ProjectSection {
+  id: number;
+  projectId: number;
+  code: string;
+  name: string;
+  description?: string;
+  displayOrder?: number;
+  status?: string;
+  contractorName?: string | null; // the ONE contractor that owns this section
+  checklistTypes?: string[];      // default standards required; empty = all
+  packageCount?: number;
+}
+
 // Package Types
 export interface Package {
   id: number;
   projectId?: number;
+  sectionId?: number | null; // optional section grouping (Project → Section → Package)
+  sectionCode?: string | null;
+  sectionName?: string | null;
+  sectionContractor?: string | null;
   code: string;
   name: string;
   location?: string;
   description?: string;
   contractorName?: string;
+  contractorDisplay?: string | null;          // package contractor, else the section's
+  checklistTypes?: string[] | null;           // package override (null = follows section)
+  sectionChecklistTypes?: string[] | null;    // section default
+  effectiveChecklistTypes?: string[] | null;  // what may be audited (null = all standards)
+  frequencies?: Record<string, 'Quarterly' | 'Half-yearly' | 'Yearly'>; // per standard (migration 021)
+  fyStartMonth?: number;                      // project's year start month (1–12)
   status: 'Active' | 'Inactive';
   createdAt: string;
 }
@@ -110,11 +135,18 @@ export interface Audit {
   packageId: number;
   package?: Package;
   auditType: AuditType;
+  checklistType?: string; // which checklist standard (EHS / ISO9001 / …); defaults to EHS
+  period?: { frequency: 'Quarterly' | 'Half-yearly' | 'Yearly'; index: number; year: number } | null;
+  periodLabel?: string | null; // e.g. "Q2 FY 2026-27" (migration 021); null = one-off audit
   auditorId: number;
   auditor?: User;
   reviewerId?: number;
   reviewer?: User;
   contractorRep?: string;
+  objective?: string;       // ISO 19011 audit-plan fields
+  auditCriteria?: string;
+  auditee?: string;
+  department?: string;
   scheduledDate?: string;
   auditDate?: string;
   status: AuditStatus;
@@ -161,9 +193,23 @@ export interface AuditResponse {
 
 // 'RM' = Removed: auditor excluded this checkpoint from the audit (reversible).
 // Removed items are hidden from all reports and dropped from compliance totals.
-export type ResponseStatus = 'C' | 'NC' | 'NA' | 'NV' | 'RM';
+// 'OFI' = Opportunity for Improvement (ISO/Quality audits only): a suggestion, not a
+// failure — excluded from the conformance score, listed separately in the report.
+export type ResponseStatus = 'C' | 'NC' | 'NA' | 'NV' | 'RM' | 'OFI';
 
-export type RiskRating = 'Critical' | 'Major' | 'Minor' | 'Observation';
+// A checklist standard the app can audit against (EHS or an ISO management system).
+export type ChecklistFamily = 'EHS' | 'ISO';
+export interface ChecklistTypeInfo {
+  code: string;      // 'EHS' | 'ISO9001' | 'ISO45001' | 'ISO14001'
+  name: string;      // display name
+  family: ChecklistFamily;
+  displayOrder: number;
+}
+
+// Risk rating is now picked directly as P1/P2. Legacy values (Critical/Major/
+// Minor/Observation) are kept in the union so existing responses still type-check;
+// the report maps both to P1/P2.
+export type RiskRating = 'P1' | 'P2' | 'Critical' | 'Major' | 'Minor' | 'Observation';
 
 export interface AuditEvidence {
   id: number;
@@ -296,9 +342,17 @@ export interface PaginatedResponse<T> {
 export interface CreateAuditForm {
   packageId: number;
   auditType: AuditType;
+  checklistType?: string; // EHS (default) / ISO9001 / …
   categoryIds: number[];
   scheduledDate: string;
   contractorRep?: string;
+  objective?: string;      // ISO 19011 audit-plan fields (optional)
+  auditCriteria?: string;
+  auditee?: string;
+  department?: string;
+  programmeId?: number;    // set when started from a scheduled programme entry
+  // The period this audit covers (migration 021); omitted/null = one-off audit
+  period?: { frequency: 'Quarterly' | 'Half-yearly' | 'Yearly'; index: number; year: number } | null;
 }
 
 export interface AuditResponseForm {

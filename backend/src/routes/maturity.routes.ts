@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { MaturityController } from '../controllers/maturity.controller';
-import { authenticate } from '../middleware/auth';
+import { authenticate, denyRoles } from '../middleware/auth';
 
 const router = Router();
 const maturityController = new MaturityController();
 
 router.use(authenticate);
+router.use(denyRoles('Client')); // contractor logins: no project-wide aggregates
 
 // Get maturity model structure
 router.get('/model', maturityController.getMaturityModel);

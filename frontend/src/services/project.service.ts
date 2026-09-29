@@ -20,6 +20,7 @@ export interface UpdateProjectData {
   endDate?: string;
   status?: 'Active' | 'Inactive' | 'Completed';
   settings?: Record<string, any>;
+  fyStartMonth?: number; // 1–12: month the client's year starts (audit periods, migration 021)
 }
 
 export interface ProjectUser {

@@ -57,6 +57,7 @@ export class ProjectController {
           endDate: p.end_date,
           status: p.status,
           settings: p.settings,
+          fyStartMonth: p.fy_start_month,
           isDefault: p.is_default || false,
           packageCount: parseInt(p.package_count) || 0,
           userCount: parseInt(p.user_count) || 0,
@@ -117,6 +118,7 @@ export class ProjectController {
           endDate: p.end_date,
           status: p.status,
           settings: p.settings,
+          fyStartMonth: p.fy_start_month,
           packageCount: parseInt(p.package_count) || 0,
           userCount: parseInt(p.user_count) || 0,
           createdAt: p.created_at,
@@ -171,6 +173,7 @@ export class ProjectController {
           endDate: p.end_date,
           status: p.status,
           settings: p.settings,
+          fyStartMonth: p.fy_start_month,
           createdAt: p.created_at,
         },
         message: 'Project created successfully',
@@ -191,6 +194,14 @@ export class ProjectController {
     try {
       const { id } = req.params;
       const { name, description, clientName, location, startDate, endDate, status, settings } = req.body;
+      // Month the client's year starts (1–12) — drives audit period labels (migration 021).
+      let fyStartMonth: number | null = null;
+      if (req.body.fyStartMonth !== undefined && req.body.fyStartMonth !== null && req.body.fyStartMonth !== '') {
+        fyStartMonth = Number(req.body.fyStartMonth);
+        if (!Number.isInteger(fyStartMonth) || fyStartMonth < 1 || fyStartMonth > 12) {
+          throw new AppError('Year start month must be 1–12', 400);
+        }
+      }
 
       const result = await db.query(
         `UPDATE projects SET
@@ -202,10 +213,11 @@ export class ProjectController {
          end_date = COALESCE($6, end_date),
          status = COALESCE($7, status),
          settings = COALESCE($8, settings),
+         fy_start_month = COALESCE($10, fy_start_month),
          updated_at = CURRENT_TIMESTAMP
          WHERE id = $9
          RETURNING *`,
-        [name, description, clientName, location, startDate, endDate, status, settings, id]
+        [name, description, clientName, location, startDate, endDate, status, settings, id, fyStartMonth]
       );
 
       if (result.rows.length === 0) {

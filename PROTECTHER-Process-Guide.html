@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>PROTECTHER Audit — End-to-End Process</title>
+<style>
+  :root {
+    --blue: #1F4E79;
+    --blue-soft: #eaf1f8;
+    --admin: #6a1b9a;   /* Super Admin */
+    --auditor: #1565c0; /* Auditor */
+    --client: #2e7d32;  /* Client */
+    --ink: #1f2933;
+    --muted: #667085;
+    --line: #e3e8ef;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: var(--ink);
+    background: #f5f7fa;
+    line-height: 1.35;
+    font-size: 12px;
+  }
+  .page {
+    max-width: 1000px;
+    margin: 18px auto;
+    background: #fff;
+    padding: 22px 26px 18px;
+    box-shadow: 0 2px 12px rgba(0,0,0,.08);
+    border-radius: 8px;
+  }
+  header { border-bottom: 3px solid var(--blue); padding-bottom: 10px; margin-bottom: 14px; }
+  .brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  h1 { color: var(--blue); font-size: 20px; margin: 0; letter-spacing: .3px; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .legend { display: flex; gap: 14px; margin-top: 8px; flex-wrap: wrap; font-size: 11px; }
+  .who { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .admin { color: var(--admin); } .admin .dot { background: var(--admin); }
+  .auditor { color: var(--auditor); } .auditor .dot { background: var(--auditor); }
+  .client { color: var(--client); } .client .dot { background: var(--client); }
+
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 20px; }
+  .phase { border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; break-inside: avoid; }
+  .phase h2 {
+    font-size: 12.5px; margin: 0 0 7px; color: var(--blue);
+    display: flex; align-items: center; gap: 7px;
+  }
+  .phase h2 .pill {
+    font-size: 10px; font-weight: 700; color: #fff; background: var(--blue);
+    border-radius: 20px; padding: 2px 8px;
+  }
+  ol.steps { margin: 0; padding-left: 0; list-style: none; counter-reset: s; }
+  ol.steps li {
+    counter-increment: s; position: relative; padding: 4px 0 4px 26px; border-top: 1px dashed var(--line);
+  }
+  ol.steps li:first-child { border-top: 0; }
+  ol.steps li::before {
+    content: counter(s); position: absolute; left: 0; top: 4px;
+    width: 18px; height: 18px; border-radius: 50%; background: var(--blue-soft); color: var(--blue);
+    font-weight: 700; font-size: 10px; display: flex; align-items: center; justify-content: center;
+  }
+  .role { font-weight: 700; font-size: 10px; text-transform: uppercase; letter-spacing: .4px; }
+  .role.admin { color: var(--admin); } .role.auditor { color: var(--auditor); } .role.client { color: var(--client); }
+  .path { color: var(--muted); font-size: 10.5px; }
+  .note { background: #fff8e6; border-left: 3px solid #f0b429; padding: 2px 7px; border-radius: 3px; font-size: 10.5px; margin-top: 3px; }
+
+  .flow {
+    margin-top: 14px; background: var(--blue-soft); border-radius: 7px; padding: 9px 12px;
+    font-size: 11px; color: var(--blue); font-weight: 600; text-align: center; line-height: 1.6;
+  }
+  .flow b { color: var(--admin); } .flow .a { color: var(--auditor); } .flow .c { color: var(--client); }
+  footer { margin-top: 12px; color: var(--muted); font-size: 10px; display: flex; justify-content: space-between; }
+
+  @media print {
+    body { background: #fff; font-size: 10.5px; }
+    .page { box-shadow: none; margin: 0; max-width: none; border-radius: 0; padding: 10px 14px; }
+    @page { size: A4 portrait; margin: 10mm; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div class="brand">
+      <h1>PROTECTHER Audit — End-to-End Process</h1>
+      <span class="sub">From creating a project to the signed close-out report</span>
+    </div>
+    <div class="legend">
+      <span class="who admin"><span class="dot"></span>Super Admin — setup &amp; approvals</span>
+      <span class="who auditor"><span class="dot"></span>Auditor — audit, verify &amp; report</span>
+      <span class="who client"><span class="dot"></span>Client — upload fixes</span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <!-- Setup -->
+    <div class="phase">
+      <h2><span class="pill">Setup</span> Create project &amp; team</h2>
+      <ol class="steps">
+        <li><span class="role admin">Super Admin</span> — Create the <b>Project</b>.
+          <div class="path">Projects → Manage Projects → New Project</div></li>
+        <li><span class="role admin">Super Admin</span> — Add the <b>Package</b> (site): code, name, contractor.
+          <div class="path">Project Settings → Packages → Add Package</div>
+          <div class="note">Pick the correct project in the top dropdown first.</div></li>
+        <li><span class="role admin">Super Admin</span> — Add the <b>Auditor</b> to the project, and create the <b>Client login</b> (locked to that one package).
+          <div class="path">Project Settings → Users → Add User</div></li>
+      </ol>
+    </div>
+
+    <!-- Audit -->
+    <div class="phase">
+      <h2><span class="pill">Audit</span> Conduct &amp; submit</h2>
+      <ol class="steps">
+        <li><span class="role auditor">Auditor</span> — Start a <b>New Audit</b>: pick package, type (Full / Partial / Focused), categories.
+          <div class="path">New Audit</div></li>
+        <li><span class="role auditor">Auditor</span> — Mark <b>every</b> item: C / NC / NA / NV / Remove. Each <b>NC</b> needs an <b>observation</b> (+ optional photo).</li>
+        <li><span class="role auditor">Auditor</span> — <b>Submit for Review</b>. Every NC becomes a <b>Correction</b>; audit → <b>Pending Review</b>.
+          <div class="note">Submit is blocked until all items are marked &amp; every NC has an observation.</div></li>
+      </ol>
+    </div>
+
+    <!-- Review -->
+    <div class="phase">
+      <h2><span class="pill">Review</span> Approve or reject</h2>
+      <ol class="steps">
+        <li><span class="role admin">Super Admin</span> — Open the audit in <b>Pending Review</b>.
+          <div class="path">Audits → Pending Review</div></li>
+        <li><span class="role admin">Super Admin</span> — <b>Approve</b> (locks it, feeds dashboards) or <b>Reject</b> (back to auditor with comments).
+          <div class="note">An auditor can't approve their own audit.</div></li>
+      </ol>
+    </div>
+
+    <!-- Phase 1 -->
+    <div class="phase">
+      <h2><span class="pill">Phase 1</span> Client fixes the NCs</h2>
+      <ol class="steps">
+        <li><span class="role client">Client</span> — Logs in, sees <b>only their NC points</b>, uploads a <b>“fixed” photo</b>, and <b>Submits</b>.
+          <div class="path">Items to Fix</div></li>
+        <li><span class="role auditor">Auditor</span> — Reviews the submission: <b>Approve</b> (closes it) or <b>Reject</b> (back with a reason).
+          <div class="path">Corrections → Client Submissions</div></li>
+      </ol>
+    </div>
+
+    <!-- Phase 2 -->
+    <div class="phase">
+      <h2><span class="pill">Phase 2</span> Follow-up audits (on site)</h2>
+      <ol class="steps">
+        <li><span class="role auditor">Auditor</span> — <b>Start Follow-up 1</b>: for each open NC mark <b>Closed / Partial / Still Open</b> + note + verification photo → <b>Complete Round</b>.
+          <div class="path">Corrections → Follow-up Audits</div></li>
+        <li><span class="role auditor">Auditor</span> — <b>Follow-up 2</b> covers the leftovers (Partial / Still Open). Max <b>2 rounds</b>.
+          <div class="note">Closed items lock; the rest carry to the next round.</div></li>
+      </ol>
+    </div>
+
+    <!-- Phase 3 -->
+    <div class="phase">
+      <h2><span class="pill">Phase 3</span> Close-out report</h2>
+      <ol class="steps">
+        <li><span class="role auditor">Auditor</span> — Generate the <b>Close-Out Report</b> (Word): cover → summary → per-NC <i>Before → Fix → Verified</i> → sign-off page.
+          <div class="path">Follow-up Audits → Close-Out Report</div></li>
+        <li><span class="role auditor">Auditor</span> + <span class="role client">Client</span> — <b>Sign off</b> and hand the report to the client as proof of compliance. ✅</li>
+      </ol>
+    </div>
+  </div>
+
+  <div class="flow">
+    Create Project → Add Package → Add Auditor + Client →
+    <span class="a">Auditor audits</span> → <b>Admin approves</b> →
+    <span class="c">Client uploads fixes</span> (Phase&nbsp;1) →
+    <span class="a">Auditor verifies on site, up to 2 rounds</span> (Phase&nbsp;2) →
+    <span class="a">Close-Out Report signed &amp; handed over</span> (Phase&nbsp;3)
+  </div>
+
+  <footer>
+    <span>PROTECTHER Safety Consultants — Audit Panel</span>
+    <span>Correction = an NC fix-task &nbsp;·&nbsp; NC = Non-Compliance</span>
+  </footer>
+</div>
+</body>
+</html>

@@ -6,6 +6,8 @@ import { AppError } from '../middleware/errorHandler';
 import { AuthRequest } from '../middleware/auth';
 import { createNotification, getPackageManagers, getUsersByRole } from './notification.controller';
 import { logger } from '../utils/logger';
+import { assertChecklistTypeAllowed } from '../utils/checklistTypes';
+import { parsePeriod, periodLabel, type Period } from '../utils/periods';
 import {
   Document,
   Packer,
@@ -33,6 +35,7 @@ import {
 import * as fs from 'fs';
 import * as path from 'path';
 import sharp from 'sharp';
+import ExcelJS from 'exceljs';
 
 // Logo paths (place logos in backend/src/assets/logos/)
 const ASSETS_PATH = path.join(__dirname, '..', 'assets', 'logos');
@@ -77,13 +80,33 @@ export const withUniqueRetry = async <T>(operation: () => Promise<T>): Promise<T
 };
 
 /**
- * Next audit number: AUD-{PACKAGE_CODE}-{YEAR}-{NNN}.
- * Sequence is per package per year, parsed from the numeric suffix
+ * Next audit number: AUD-{PACKAGE_CODE}-{YEAR}-{NNN}, or AUD-{SECTION}-{PACKAGE}-{YEAR}-{NNN}
+ * for a package inside a section (package codes repeat across sections — migration 020).
+ * Sequence is per prefix per year, parsed from the numeric suffix
  * (the digits after the last hyphen) of existing audit numbers.
  */
-export const generateAuditNumber = async (client: Queryable, packageCode: string): Promise<string> => {
+/**
+ * Package label for reports: "CODE - Name", prefixed with the section and suffixed with the
+ * contractor when the package is in a section (package codes repeat across sections —
+ * migration 020). Unsectioned packages print exactly as before.
+ */
+const pkgLabel = (a: any): string => {
+  const base = `${a.package_code} - ${a.package_name}`;
+  const period = auditPeriodLabel(a);
+  const withPeriod = (s: string) => (period ? `${s} · ${period}` : s);
+  if (!a.section_code) return withPeriod(base);
+  return withPeriod(`${a.section_code} / ${base}${a.contractor_display ? ` (${a.contractor_display})` : ''}`);
+};
+
+/** "Q2 FY 2026-27" for an audit row (needs period_* + fy_start_month), or null for a one-off audit. */
+export const auditPeriodLabel = (a: any): string | null =>
+  a && a.period_frequency
+    ? periodLabel({ frequency: a.period_frequency, index: a.period_index, year: a.period_year }, a.fy_start_month ?? 4)
+    : null;
+
+export const generateAuditNumber = async (client: Queryable, packageCode: string, sectionCode?: string | null): Promise<string> => {
   const year = new Date().getFullYear();
-  const prefix = `AUD-${packageCode}-${year}-`;
+  const prefix = sectionCode ? `AUD-${sectionCode}-${packageCode}-${year}-` : `AUD-${packageCode}-${year}-`;
   const result = await client.query(
     `SELECT COALESCE(MAX(CAST(SUBSTRING(audit_number FROM '[0-9]+$') AS INTEGER)), 0) AS max_seq
      FROM audits
@@ -125,7 +148,7 @@ export const generateCapaNumber = async (client: Queryable, offset = 0): Promise
  */
 const assertAuditAccess = async (auditId: string | number, req: AuthRequest) => {
   const result = await db.query(
-    `SELECT a.id, a.status, a.locked_at, p.project_id
+    `SELECT a.id, a.status, a.locked_at, a.package_id, p.project_id
      FROM audits a
      JOIN packages p ON a.package_id = p.id
      WHERE a.id = $1`,
@@ -137,6 +160,16 @@ const assertAuditAccess = async (auditId: string | number, req: AuthRequest) => 
   if (req.user!.roleName !== 'Super Admin' && result.rows[0].project_id !== req.projectId) {
     throw new AppError('Access denied to this audit', 403);
   }
+  // A package-scoped user (auditor/client) may only touch audits for a package in
+  // their assigned set. Full/multi-package auditors have an empty set and stay
+  // project-scoped. See migration 011.
+  const scopeIds = req.user!.packageIds || [];
+  if (
+    req.user!.roleName !== 'Super Admin' && req.user!.roleName !== 'PMC Head' &&
+    scopeIds.length > 0 && !scopeIds.includes(result.rows[0].package_id)
+  ) {
+    throw new AppError('Access denied — this audit is for a different package', 403);
+  }
   return result.rows[0];
 };
 
@@ -146,7 +179,7 @@ const assertAuditAccess = async (auditId: string | number, req: AuthRequest) => 
  */
 const assertResponseAccess = async (responseId: string | number, req: AuthRequest) => {
   const result = await db.query(
-    `SELECT ar.id, a.id as audit_id, a.status, a.locked_at, p.project_id
+    `SELECT ar.id, a.id as audit_id, a.status, a.locked_at, a.package_id, p.project_id
      FROM audit_responses ar
      JOIN audits a ON ar.audit_id = a.id
      JOIN packages p ON a.package_id = p.id
@@ -158,6 +191,14 @@ const assertResponseAccess = async (responseId: string | number, req: AuthReques
   }
   if (req.user!.roleName !== 'Super Admin' && result.rows[0].project_id !== req.projectId) {
     throw new AppError('Access denied to this audit', 403);
+  }
+  // Package-scoped users only touch their assigned packages' responses (see assertAuditAccess).
+  const scopeIds = req.user!.packageIds || [];
+  if (
+    req.user!.roleName !== 'Super Admin' && req.user!.roleName !== 'PMC Head' &&
+    scopeIds.length > 0 && !scopeIds.includes(result.rows[0].package_id)
+  ) {
+    throw new AppError('Access denied — this audit is for a different package', 403);
   }
   return result.rows[0];
 };
@@ -182,9 +223,13 @@ export class AuditController {
 
       let query = `
         SELECT a.*, p.code as package_code, p.name as package_name,
+               ps.code as section_code, ps.name as section_name,
+               (SELECT fy_start_month FROM projects WHERE id = p.project_id) AS fy_start_month,
+               COALESCE(NULLIF(TRIM(p.contractor_name), ''), NULLIF(TRIM(ps.contractor_name), '')) as contractor_display,
                u.name as auditor_name, u.email as auditor_email
         FROM audits a
         JOIN packages p ON a.package_id = p.id
+        LEFT JOIN project_sections ps ON p.section_id = ps.id
         LEFT JOIN users u ON a.auditor_id = u.id
         WHERE 1=1
       `;
@@ -202,9 +247,10 @@ export class AuditController {
       // who creates an audit for a package other than their assigned one (the
       // New Audit wizard allows this) could never see it in the list again.
       if (req.user!.roleName !== 'Super Admin' && req.user!.roleName !== 'PMC Head') {
-        if (req.user!.packageId) {
-          query += ` AND (a.package_id = $${paramIndex} OR a.auditor_id = $${paramIndex + 1})`;
-          params.push(req.user!.packageId, req.user!.id);
+        const scopeIds = req.user!.packageIds || [];
+        if (scopeIds.length > 0) {
+          query += ` AND (a.package_id = ANY($${paramIndex}) OR a.auditor_id = $${paramIndex + 1})`;
+          params.push(scopeIds, req.user!.id);
           paramIndex += 2;
         } else {
           query += ` AND a.auditor_id = $${paramIndex++}`;
@@ -227,6 +273,11 @@ export class AuditController {
         params.push(auditorId);
       }
 
+      if (req.query.type) {
+        query += ` AND a.checklist_type = $${paramIndex++}`;
+        params.push(String(req.query.type));
+      }
+
       // Get total count - use parameterized query for security and reliability
       let countQuery = `
         SELECT COUNT(*) as count
@@ -243,9 +294,10 @@ export class AuditController {
         countParams.push(projectId);
       }
       if (req.user!.roleName !== 'Super Admin' && req.user!.roleName !== 'PMC Head') {
-        if (req.user!.packageId) {
-          countQuery += ` AND (a.package_id = $${countParamIndex} OR a.auditor_id = $${countParamIndex + 1})`;
-          countParams.push(req.user!.packageId, req.user!.id);
+        const scopeIds = req.user!.packageIds || [];
+        if (scopeIds.length > 0) {
+          countQuery += ` AND (a.package_id = ANY($${countParamIndex}) OR a.auditor_id = $${countParamIndex + 1})`;
+          countParams.push(scopeIds, req.user!.id);
           countParamIndex += 2;
         } else {
           countQuery += ` AND a.auditor_id = $${countParamIndex++}`;
@@ -263,6 +315,10 @@ export class AuditController {
       if (auditorId) {
         countQuery += ` AND a.auditor_id = $${countParamIndex++}`;
         countParams.push(auditorId);
+      }
+      if (req.query.type) {
+        countQuery += ` AND a.checklist_type = $${countParamIndex++}`;
+        countParams.push(String(req.query.type));
       }
 
       const countResult = await db.query(countQuery, countParams);
@@ -284,8 +340,16 @@ export class AuditController {
             id: audit.package_id,
             code: audit.package_code,
             name: audit.package_name,
+            sectionCode: audit.section_code,
+            sectionName: audit.section_name,
+            contractorDisplay: audit.contractor_display,
           },
           auditType: audit.audit_type,
+          checklistType: audit.checklist_type,
+          period: audit.period_frequency
+            ? { frequency: audit.period_frequency, index: audit.period_index, year: audit.period_year }
+            : null,
+          periodLabel: auditPeriodLabel(audit),
           auditorId: audit.auditor_id,
           auditor: audit.auditor_id
             ? {
@@ -324,7 +388,18 @@ export class AuditController {
         return res.status(400).json({ success: false, errors: errors.array() });
       }
 
-      const { packageId, auditType, categoryIds, scheduledDate, contractorRep } = req.body;
+      const { packageId, auditType, categoryIds, scheduledDate, contractorRep, checklistType,
+              objective, auditCriteria, auditee, department, programmeId } = req.body;
+      // Which checklist standard this audit runs against (EHS / ISO9001 / …). Defaults
+      // to EHS so existing callers are unaffected.
+      const clType = checklistType || 'EHS';
+      // The period this audit covers, e.g. Q2 (migration 021). Optional — one-off audits have none.
+      let period: Period | null;
+      try {
+        period = parsePeriod(req.body.period);
+      } catch (e: any) {
+        throw new AppError(e.message || 'Invalid period', 400);
+      }
 
       if (!Array.isArray(categoryIds) || categoryIds.length === 0) {
         throw new AppError('At least one category must be selected', 400);
@@ -342,12 +417,78 @@ export class AuditController {
       }
 
       // Get package code and verify it belongs to the caller's project
-      const packageResult = await db.query('SELECT code, project_id FROM packages WHERE id = $1', [packageId]);
+      const packageResult = await db.query(
+        `SELECT p.code, p.project_id, ps.code AS section_code
+         FROM packages p LEFT JOIN project_sections ps ON p.section_id = ps.id
+         WHERE p.id = $1`,
+        [packageId]
+      );
       if (packageResult.rows.length === 0) {
         throw new AppError('Package not found', 404);
       }
       if (req.user!.roleName !== 'Super Admin' && packageResult.rows[0].project_id !== req.projectId) {
         throw new AppError('Access denied to this package', 403);
+      }
+      // A package/section-scoped user may only audit packages in their set.
+      const scopeIds = req.user!.packageIds || [];
+      if (!['Super Admin', 'PMC Head'].includes(req.user!.roleName) && scopeIds.length > 0 &&
+          !scopeIds.includes(Number(packageId))) {
+        throw new AppError('Access denied to this package', 403);
+      }
+      // Contract rule: only the standards required for this package/section (migration 020).
+      await assertChecklistTypeAllowed(db, packageId, clType);
+
+      // Guard: ONE audit per package + standard + period (e.g. only one Q2 EHS audit for this
+      // package). Super Admin may override for genuine exceptions (e.g. a re-audit).
+      if (period && req.user!.roleName !== 'Super Admin') {
+        const dup = await db.query(
+          `SELECT a.id, a.audit_number, a.status, u.name AS auditor_name
+           FROM audits a LEFT JOIN users u ON a.auditor_id = u.id
+           WHERE a.package_id = $1 AND a.checklist_type = $2 AND a.period_frequency = $3
+             AND a.period_index = $4 AND a.period_year = $5
+           ORDER BY a.created_at DESC LIMIT 1`,
+          [packageId, clType, period.frequency, period.index, period.year]
+        );
+        if (dup.rows.length > 0) {
+          const ex = dup.rows[0];
+          const fy = await db.query('SELECT fy_start_month FROM projects WHERE id = $1', [packageResult.rows[0].project_id]);
+          const label = periodLabel(period, fy.rows[0]?.fy_start_month ?? 4);
+          return res.status(409).json({
+            success: false,
+            message: `This package already has an audit for ${label} (${clType}, ${ex.audit_number}, ${ex.status}). Open that one instead.`,
+            existingAudit: { id: ex.id, auditNumber: ex.audit_number, status: ex.status, auditorName: ex.auditor_name },
+          });
+        }
+      }
+
+      // Guard: at most ONE open (Draft/In Progress) audit per package PER STANDARD, so
+      // an auditor can't start duplicate audits of the same standard for the same
+      // package (split findings, dup NCs) — but a package CAN have an open EHS and an
+      // open ISO 9001 audit at once. Super Admin may override for genuine exceptions.
+      if (req.user!.roleName !== 'Super Admin') {
+        const openAudit = await db.query(
+          `SELECT a.id, a.audit_number, a.status, u.name AS auditor_name
+           FROM audits a LEFT JOIN users u ON a.auditor_id = u.id
+           WHERE a.package_id = $1 AND a.checklist_type = $2 AND a.status IN ('Draft', 'In Progress')
+           ORDER BY a.created_at DESC LIMIT 1`,
+          [packageId, clType]
+        );
+        if (openAudit.rows.length > 0) {
+          const ex = openAudit.rows[0];
+          return res.status(409).json({
+            success: false,
+            message:
+              `An open audit (${ex.audit_number}) already exists for this package` +
+              (ex.auditor_name ? `, started by ${ex.auditor_name}` : '') +
+              `. Resume it instead of starting a new one.`,
+            existingAudit: {
+              id: ex.id,
+              auditNumber: ex.audit_number,
+              status: ex.status,
+              auditorName: ex.auditor_name,
+            },
+          });
+        }
       }
 
       // Count total items for selected categories
@@ -362,13 +503,16 @@ export class AuditController {
       // Create audit + category links atomically, retrying on audit number races
       const audit = await withUniqueRetry(() =>
         db.transaction(async (client) => {
-          const auditNumber = await generateAuditNumber(client, packageResult.rows[0].code);
+          const auditNumber = await generateAuditNumber(client, packageResult.rows[0].code, packageResult.rows[0].section_code);
 
           const result = await client.query(
-            `INSERT INTO audits (audit_number, package_id, audit_type, auditor_id, scheduled_date, contractor_rep, total_items, status)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'Draft')
+            `INSERT INTO audits (audit_number, package_id, audit_type, checklist_type, auditor_id, scheduled_date, contractor_rep, total_items, objective, audit_criteria, auditee, department,
+                                 period_frequency, period_index, period_year, status)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'Draft')
              RETURNING *`,
-            [auditNumber, packageId, auditType, req.user!.id, scheduledDate || null, contractorRep || null, totalItems]
+            [auditNumber, packageId, auditType, clType, req.user!.id, scheduledDate || null, contractorRep || null, totalItems,
+             objective || null, auditCriteria || null, auditee || null, department || null,
+             period?.frequency ?? null, period?.index ?? null, period?.year ?? null]
           );
 
           const created = result.rows[0];
@@ -378,6 +522,14 @@ export class AuditController {
             await client.query(
               'INSERT INTO audit_category_selection (audit_id, category_id) VALUES ($1, $2)',
               [created.id, categoryId]
+            );
+          }
+
+          // If started from a scheduled programme entry, link the new audit to it.
+          if (programmeId) {
+            await client.query(
+              'UPDATE audit_programmes SET audit_id = $1 WHERE id = $2 AND audit_id IS NULL',
+              [created.id, programmeId]
             );
           }
 
@@ -394,6 +546,7 @@ export class AuditController {
             id: packageId,
             code: packageResult.rows[0].code,
           },
+          checklistType: audit.checklist_type,
           status: audit.status,
           totalItems: audit.total_items,
           createdAt: audit.created_at,
@@ -412,10 +565,14 @@ export class AuditController {
 
       const result = await db.query(
         `SELECT a.*, p.code as package_code, p.name as package_name,
+               ps.code as section_code, ps.name as section_name,
+               (SELECT fy_start_month FROM projects WHERE id = p.project_id) AS fy_start_month,
+               COALESCE(NULLIF(TRIM(p.contractor_name), ''), NULLIF(TRIM(ps.contractor_name), '')) as contractor_display,
                 u.name as auditor_name, u.email as auditor_email,
                 r.name as reviewer_name
          FROM audits a
          JOIN packages p ON a.package_id = p.id
+         LEFT JOIN project_sections ps ON p.section_id = ps.id
          LEFT JOIN users u ON a.auditor_id = u.id
          LEFT JOIN users r ON a.reviewer_id = r.id
          WHERE a.id = $1`,
@@ -450,6 +607,13 @@ export class AuditController {
         [id]
       );
 
+      // Sub-sections the auditor has removed from this audit (migration 014) —
+      // drives the greyed header + Restore button on the audit page.
+      const removedSectionsResult = await db.query(
+        `SELECT section_id FROM audit_removed_sections WHERE audit_id = $1`,
+        [id]
+      );
+
       res.json({
         success: true,
         data: {
@@ -460,8 +624,16 @@ export class AuditController {
             id: audit.package_id,
             code: audit.package_code,
             name: audit.package_name,
+            sectionCode: audit.section_code,
+            sectionName: audit.section_name,
+            contractorDisplay: audit.contractor_display,
           },
           auditType: audit.audit_type,
+          checklistType: audit.checklist_type,
+          period: audit.period_frequency
+            ? { frequency: audit.period_frequency, index: audit.period_index, year: audit.period_year }
+            : null,
+          periodLabel: auditPeriodLabel(audit),
           auditorId: audit.auditor_id,
           auditor: {
             id: audit.auditor_id,
@@ -471,6 +643,10 @@ export class AuditController {
           reviewerId: audit.reviewer_id,
           reviewer: audit.reviewer_id ? { name: audit.reviewer_name } : null,
           contractorRep: audit.contractor_rep,
+          objective: audit.objective,
+          auditCriteria: audit.audit_criteria,
+          auditee: audit.auditee,
+          department: audit.department,
           scheduledDate: audit.scheduled_date,
           auditDate: audit.audit_date,
           status: audit.status,
@@ -497,6 +673,7 @@ export class AuditController {
             isCustom: true,
             createdByName: it.created_by_name,
           })),
+          removedSections: removedSectionsResult.rows.map((r) => r.section_id),
           createdAt: audit.created_at,
           completedAt: audit.completed_at,
           approvedAt: audit.approved_at,
@@ -628,7 +805,7 @@ export class AuditController {
   updateAudit = async (req: AuthRequest, res: Response, next: NextFunction) => {
     try {
       const { id } = req.params;
-      const { scheduledDate, contractorRep, auditDate } = req.body;
+      const { scheduledDate, contractorRep, auditDate, objective, auditCriteria, auditee, department } = req.body;
 
       const audit = await assertAuditAccess(id, req);
       if (audit.locked_at || audit.status === 'Approved') {
@@ -639,9 +816,13 @@ export class AuditController {
         `UPDATE audits SET
          scheduled_date = COALESCE($1, scheduled_date),
          contractor_rep = COALESCE($2, contractor_rep),
-         audit_date = COALESCE($3, audit_date)
+         audit_date = COALESCE($3, audit_date),
+         objective = COALESCE($5, objective),
+         audit_criteria = COALESCE($6, audit_criteria),
+         auditee = COALESCE($7, auditee),
+         department = COALESCE($8, department)
          WHERE id = $4`,
-        [scheduledDate, contractorRep, auditDate, id]
+        [scheduledDate, contractorRep, auditDate, id, objective, auditCriteria, auditee, department]
       );
 
       res.json({
@@ -692,29 +873,61 @@ export class AuditController {
         [id]
       );
 
-      // Each NC item must have SOME proof: a photo OR a written observation note.
-      // (A missing document/register can't be photographed, so a note counts as
-      // evidence for it; a physical hazard is proven with a photo.)
-      const ncWithoutEvidence = await db.query(
+      // Every checklist item must be attended (given a status) before the audit
+      // can be submitted. This blocks an accidental one-tap submit of a half-done
+      // audit. Items the auditor genuinely couldn't check should be marked NA/NV,
+      // and anything not relevant can be Removed (RM) — an RM item counts as
+      // attended, an unmarked item does not. The expected set = master items in
+      // this audit's selected categories + the audit's own custom checkpoints.
+      const unattended = await db.query(
+        `WITH expected AS (
+           SELECT ai.id
+           FROM audit_items ai
+           JOIN audit_sections s ON ai.section_id = s.id
+           JOIN audit_category_selection acs
+                ON acs.category_id = s.category_id AND acs.audit_id = $1
+           JOIN audits a ON a.id = $1
+           WHERE ai.is_active = true AND ai.is_custom = false
+             AND ai.effective_from <= a.created_at::date
+           UNION
+           SELECT ai.id FROM audit_items ai
+           WHERE ai.is_custom = true AND ai.created_in_audit_id = $1
+         )
+         SELECT COUNT(*)::int AS n
+         FROM expected e
+         LEFT JOIN audit_responses ar
+                ON ar.audit_item_id = e.id AND ar.audit_id = $1
+         WHERE ar.status IS NULL`,
+        [id]
+      );
+      if (unattended.rows[0].n > 0) {
+        throw new AppError(
+          `Cannot submit yet — ${unattended.rows[0].n} checklist item(s) are still not marked. ` +
+          `Mark every item first (use NA/NV if you couldn't check it, or Remove the ones that don't apply).`,
+          400
+        );
+      }
+
+      // Every NC item must have a written observation (a photo is optional).
+      // The observation is what the client reads to understand the finding, so
+      // it's mandatory; photos are supporting evidence and can be added or not.
+      const ncWithoutObservation = await db.query(
         `SELECT ar.id, ai.sr_no, ai.audit_point, s.name as section_name
          FROM audit_responses ar
          JOIN audit_items ai ON ar.audit_item_id = ai.id
          JOIN audit_sections s ON ai.section_id = s.id
-         LEFT JOIN audit_evidences ae ON ar.id = ae.response_id
          WHERE ar.audit_id = $1 AND ar.status = 'NC'
-           AND COALESCE(TRIM(ar.observation), '') = ''
-         GROUP BY ar.id, ai.sr_no, ai.audit_point, s.name
-         HAVING COUNT(ae.id) = 0`,
+           AND COALESCE(TRIM(ar.observation), '') = ''`,
         [id]
       );
 
-      // Block submit only for NC items that have NEITHER a photo NOR a note.
-      if (ncWithoutEvidence.rows.length > 0) {
-        const missingItems = ncWithoutEvidence.rows.map((r: any) =>
+      // Block submit for any NC item with no written observation.
+      if (ncWithoutObservation.rows.length > 0) {
+        const missingItems = ncWithoutObservation.rows.map((r: any) =>
           `${r.section_name} - Item ${r.sr_no}`
         );
         throw new AppError(
-          `Cannot submit audit. Each NC item needs a photo OR a written observation. Missing on: ${missingItems.join(', ')}`,
+          `Cannot submit audit. Each NC item needs a written observation. Missing on: ${missingItems.join(', ')}`,
           400
         );
       }
@@ -1027,10 +1240,33 @@ export class AuditController {
         throw new AppError('This audit has been approved and is locked. No changes allowed.', 403);
       }
 
-      const savedCount = await db.transaction(async (client) => {
+      const { saved: savedCount, skipped: skippedCount } = await db.transaction(async (client) => {
         let saved = 0;
+        let skipped = 0;
+
+        // Only accept responses for items that actually belong to this audit:
+        // master checklist items (is_custom=false) or THIS audit's own custom
+        // points. This makes the save resilient to a stale client that still
+        // references a checkpoint that was deleted (e.g. a removed custom point)
+        // or belongs to another audit — previously such a row hit a foreign-key
+        // violation that rolled back and 500'd the ENTIRE batch, blocking all of
+        // the auditor's edits until they refreshed.
+        const itemIds = responses
+          .map((r: any) => r.auditItemId)
+          .filter((x: any) => Number.isInteger(x));
+        const validRes = await client.query(
+          `SELECT id FROM audit_items
+           WHERE id = ANY($1::int[]) AND (is_custom = false OR created_in_audit_id = $2)`,
+          [itemIds, id]
+        );
+        const validIds = new Set<number>(validRes.rows.map((r: any) => r.id));
 
         for (const response of responses) {
+          // Silently skip stale/foreign items so one bad row can't fail the save
+          if (!validIds.has(response.auditItemId)) {
+            skipped++;
+            continue;
+          }
           // Get existing response for history tracking
           const existingResponse = await client.query(
             'SELECT * FROM audit_responses WHERE audit_id = $1 AND audit_item_id = $2',
@@ -1129,15 +1365,197 @@ export class AuditController {
           [compliantCount, nonCompliantCount, naCount, compliancePercentage, id]
         );
 
-        return saved;
+        return { saved, skipped };
       });
+
+      if (skippedCount > 0) {
+        logger.warn(`saveAuditResponses: skipped ${skippedCount} response(s) for items not in audit ${id} (stale/deleted checkpoints)`);
+      }
 
       res.json({
         success: true,
         data: {
           savedCount,
+          skippedCount,
         },
       });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  /**
+   * Recompute an audit's compliance counts from ALL its stored responses.
+   * Shared by the section remove/restore handlers (same math as saveAuditResponses).
+   * RM/NA/NV never count toward compliance; % = C / (C + NC).
+   */
+  private recomputeAuditCounts = async (client: any, auditId: string | number) => {
+    const countsResult = await client.query(
+      `SELECT status, COUNT(*) as count FROM audit_responses WHERE audit_id = $1 GROUP BY status`,
+      [auditId]
+    );
+    let compliantCount = 0;
+    let nonCompliantCount = 0;
+    let naCount = 0;
+    for (const row of countsResult.rows) {
+      if (row.status === 'C') compliantCount = parseInt(row.count);
+      else if (row.status === 'NC') nonCompliantCount = parseInt(row.count);
+      else if (row.status === 'NA') naCount = parseInt(row.count);
+    }
+    const answeredExcludingNa = compliantCount + nonCompliantCount;
+    const compliancePercentage = answeredExcludingNa > 0
+      ? Math.round((compliantCount / answeredExcludingNa) * 100 * 10) / 10
+      : null;
+    await client.query(
+      `UPDATE audits SET compliant_count = $1, non_compliant_count = $2, na_count = $3,
+       compliance_percentage = $4 WHERE id = $5`,
+      [compliantCount, nonCompliantCount, naCount, compliancePercentage, auditId]
+    );
+  };
+
+  /**
+   * Remove a WHOLE sub-section from an audit: every item in it is set to `RM`
+   * (excluded from reports/compliance). We first snapshot each item's current
+   * status into audit_removed_sections.prior_statuses so Restore can put them
+   * back exactly as they were (blank items → null → restored to blank).
+   * Idempotent: re-removing an already-removed section is a no-op (never
+   * overwrites the original snapshot with an all-RM one).
+   */
+  removeSection = async (req: AuthRequest, res: Response, next: NextFunction) => {
+    try {
+      const { id, sectionId } = req.params;
+      const audit = await assertAuditAccess(id, req);
+      if (audit.status === 'Approved' || audit.locked_at) {
+        throw new AppError('This audit has been approved and is locked. No changes allowed.', 403);
+      }
+
+      await db.transaction(async (client) => {
+        // Already removed? no-op (preserve the original snapshot).
+        const existingRemoval = await client.query(
+          `SELECT 1 FROM audit_removed_sections WHERE audit_id = $1 AND section_id = $2`,
+          [id, sectionId]
+        );
+        if (existingRemoval.rows.length > 0) return;
+
+        // The exact item set this audit shows for the section: master items
+        // effective on/before the audit's creation date + this audit's own custom
+        // points, but only for a category selected in this audit.
+        const itemsRes = await client.query(
+          `SELECT ai.id, ar.status AS current_status
+           FROM audit_items ai
+           JOIN audit_sections s ON ai.section_id = s.id
+           LEFT JOIN audit_responses ar ON ar.audit_id = $2 AND ar.audit_item_id = ai.id
+           WHERE ai.section_id = $1
+             AND ai.is_active = true
+             AND (ai.is_custom = false OR ai.created_in_audit_id = $2)
+             AND ai.effective_from <= (SELECT created_at::date FROM audits WHERE id = $2)
+             AND s.category_id IN (SELECT category_id FROM audit_category_selection WHERE audit_id = $2)`,
+          [sectionId, id]
+        );
+        if (itemsRes.rows.length === 0) {
+          throw new AppError('This sub-section has no items in this audit.', 400);
+        }
+
+        const prior: Record<string, string | null> = {};
+        for (const row of itemsRes.rows) {
+          prior[row.id] = row.current_status ?? null;
+        }
+
+        // Set every item to RM (upsert, so blank items get an RM row too) + history.
+        for (const row of itemsRes.rows) {
+          const old = row.current_status ?? null;
+          if (old === 'RM') continue; // already RM individually — leave it
+          const upsert = await client.query(
+            `INSERT INTO audit_responses (audit_id, audit_item_id, status, updated_by)
+             VALUES ($1, $2, 'RM', $3)
+             ON CONFLICT (audit_id, audit_item_id) DO UPDATE SET
+               status = 'RM', updated_by = EXCLUDED.updated_by, updated_at = CURRENT_TIMESTAMP
+             RETURNING id`,
+            [id, row.id, req.user!.id]
+          );
+          await client.query(
+            `INSERT INTO audit_response_history
+             (response_id, audit_id, audit_item_id, action, old_status, new_status,
+              changed_by, changed_by_name, ip_address)
+             VALUES ($1, $2, $3, $4, $5, 'RM', $6, $7, $8)`,
+            [upsert.rows[0].id, id, row.id, old ? 'updated' : 'created', old,
+             req.user!.id, req.user!.name, req.ip || null]
+          );
+        }
+
+        await client.query(
+          `INSERT INTO audit_removed_sections (audit_id, section_id, prior_statuses, removed_by)
+           VALUES ($1, $2, $3::jsonb, $4)`,
+          [id, sectionId, JSON.stringify(prior), req.user!.id]
+        );
+
+        await this.recomputeAuditCounts(client, id);
+      });
+
+      res.json({ success: true, data: { sectionId: Number(sectionId), removed: true } });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  /**
+   * Restore a previously-removed sub-section: each item goes back to EXACTLY the
+   * status it had before removal (from the snapshot). Items that were blank
+   * (null in the snapshot) have their RM row deleted → back to unanswered.
+   */
+  restoreSection = async (req: AuthRequest, res: Response, next: NextFunction) => {
+    try {
+      const { id, sectionId } = req.params;
+      const audit = await assertAuditAccess(id, req);
+      if (audit.status === 'Approved' || audit.locked_at) {
+        throw new AppError('This audit has been approved and is locked. No changes allowed.', 403);
+      }
+
+      await db.transaction(async (client) => {
+        const removal = await client.query(
+          `SELECT prior_statuses FROM audit_removed_sections WHERE audit_id = $1 AND section_id = $2`,
+          [id, sectionId]
+        );
+        if (removal.rows.length === 0) {
+          throw new AppError('This sub-section is not removed.', 400);
+        }
+        const prior: Record<string, string | null> = removal.rows[0].prior_statuses || {};
+
+        for (const [itemIdStr, oldStatus] of Object.entries(prior)) {
+          const itemId = Number(itemIdStr);
+          if (oldStatus === null || oldStatus === undefined) {
+            // Was blank → drop the RM row so it returns to unanswered.
+            await client.query(
+              `DELETE FROM audit_responses WHERE audit_id = $1 AND audit_item_id = $2 AND status = 'RM'`,
+              [id, itemId]
+            );
+          } else {
+            const upd = await client.query(
+              `UPDATE audit_responses SET status = $3, updated_by = $4, updated_at = CURRENT_TIMESTAMP
+               WHERE audit_id = $1 AND audit_item_id = $2 RETURNING id`,
+              [id, itemId, oldStatus, req.user!.id]
+            );
+            if (upd.rows[0]) {
+              await client.query(
+                `INSERT INTO audit_response_history
+                 (response_id, audit_id, audit_item_id, action, old_status, new_status,
+                  changed_by, changed_by_name, ip_address)
+                 VALUES ($1, $2, $3, 'updated', 'RM', $4, $5, $6, $7)`,
+                [upd.rows[0].id, id, itemId, oldStatus, req.user!.id, req.user!.name, req.ip || null]
+              );
+            }
+          }
+        }
+
+        await client.query(
+          `DELETE FROM audit_removed_sections WHERE audit_id = $1 AND section_id = $2`,
+          [id, sectionId]
+        );
+
+        await this.recomputeAuditCounts(client, id);
+      });
+
+      res.json({ success: true, data: { sectionId: Number(sectionId), restored: true } });
     } catch (error) {
       next(error);
     }
@@ -1224,6 +1642,225 @@ export class AuditController {
     }
   };
 
+  /**
+   * ISO / Quality (ISO 9001 …) audit report — Word. Distinct from the EHS report:
+   * ISO 19011 structure — audit-plan header, conformance summary (Conforming /
+   * Nonconformity Major+Minor / OFI / N/A + Conformance %), findings by clause
+   * (Clause · Audit Question · Objective Evidence · Status · Observation), a
+   * Nonconformities section with photos + severity, an Opportunities-for-Improvement
+   * list, an overall conclusion, and an auditor + auditee sign-off. `audit` is the
+   * already-fetched row (with package_code/name + auditor_name).
+   */
+  private buildIsoWordReport = async (audit: any, id: string, res: Response) => {
+    const ctRes = await db.query(`SELECT name FROM checklist_types WHERE code = $1`, [audit.checklist_type]);
+    const standardName = ctRes.rows[0]?.name || audit.checklist_type;
+
+    const respRes = await db.query(
+      `SELECT ar.status, ar.observation, ar.remarks, ar.risk_rating,
+              ai.sr_no, ai.audit_point, ai.standard_reference, ai.evidence_required, ai.is_custom,
+              s.code AS section_code, s.name AS section_name,
+              c.code AS category_code, c.name AS category_name, c.display_order AS cat_order,
+              COALESCE(json_agg(json_build_object('filePath', ae.file_path, 'fileType', ae.file_type))
+                       FILTER (WHERE ae.id IS NOT NULL), '[]') AS evidence
+       FROM audit_responses ar
+       JOIN audit_items ai ON ar.audit_item_id = ai.id
+       JOIN audit_sections s ON ai.section_id = s.id
+       JOIN audit_categories c ON s.category_id = c.id
+       LEFT JOIN audit_evidences ae ON ar.id = ae.response_id
+       WHERE ar.audit_id = $1
+       GROUP BY ar.id, ar.status, ar.observation, ar.remarks, ar.risk_rating, ai.sr_no, ai.audit_point,
+                ai.standard_reference, ai.evidence_required, ai.is_custom, s.code, s.name, s.display_order,
+                c.code, c.name, c.display_order
+       ORDER BY c.display_order, s.display_order, ai.sr_no`,
+      [id]
+    );
+    const rows = respRes.rows.filter((r: any) => r.status !== 'RM');
+
+    // ----- Counts -----
+    let conforming = 0, nc = 0, ofi = 0, na = 0, nv = 0, major = 0, minor = 0;
+    for (const r of rows) {
+      if (r.status === 'C') conforming++;
+      else if (r.status === 'NC') { nc++; (['P1', 'Critical', 'High'].includes(r.risk_rating) ? major++ : minor++); }
+      else if (r.status === 'OFI') ofi++;
+      else if (r.status === 'NA') na++;
+      else if (r.status === 'NV') nv++;
+    }
+    const denom = conforming + nc;
+    const conformancePct = denom > 0 ? Math.round((conforming / denom) * 1000) / 10 : null;
+    const severity = (rr: string) => (['P1', 'Critical', 'High'].includes(rr) ? 'Major' : 'Minor');
+
+    // ----- Pre-compress evidence images once -----
+    const compressed = new Map<string, { data: Buffer; width: number; height: number }>();
+    const paths = new Set<string>();
+    for (const r of rows) for (const ev of (r.evidence || [])) {
+      if (ev.filePath && ev.fileType?.startsWith('image/')) paths.add(ev.filePath);
+    }
+    await Promise.all(Array.from(paths).map(async (fp) => {
+      try {
+        const full = path.resolve(fp);
+        if (!fs.existsSync(full)) return;
+        const data = await sharp(full).rotate().resize({ width: 1000, withoutEnlargement: true }).jpeg({ quality: 70 }).toBuffer();
+        const m = await sharp(data).metadata();
+        compressed.set(fp, { data, width: m.width || 1000, height: m.height || 750 });
+      } catch { logger.warn(`ISO report: could not compress ${fp}`); }
+    }));
+    const evImgs = (evidence: any[], maxW = 150, maxH = 120): Paragraph[] => {
+      const out: Paragraph[] = [];
+      for (const ev of (evidence || [])) {
+        const img = ev.filePath && compressed.get(ev.filePath);
+        if (!img) continue;
+        const scale = Math.min(maxW / img.width, maxH / img.height, 1);
+        out.push(new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 60 },
+          children: [new ImageRun({ data: img.data, transformation: { width: Math.round(img.width * scale), height: Math.round(img.height * scale) }, type: 'jpg' })] }));
+      }
+      return out;
+    };
+
+    const isoMeta: Record<string, { label: string; color: string }> = {
+      C: { label: 'Conforming', color: '008000' },
+      NC: { label: 'Nonconformity', color: 'C00000' },
+      OFI: { label: 'OFI', color: '0070C0' },
+      NA: { label: 'N/A', color: '666666' },
+      NV: { label: 'Not Verified', color: 'ED7D31' },
+    };
+
+    const kids: any[] = [];
+    const H = (text: string) => new Paragraph({ text, heading: HeadingLevel.HEADING_2, spacing: { before: 300, after: 120 } });
+    const hCell = (text: string, size: number) => new TableCell({ shading: { fill: '1F4E79' }, verticalAlign: VerticalAlign.CENTER, width: { size, type: WidthType.PERCENTAGE }, children: [new Paragraph({ children: [new TextRun({ text, bold: true, color: 'FFFFFF', size: 18 })] })] });
+    const info = (label: string, value?: string) => new Paragraph({ spacing: { after: 60 }, children: [new TextRun({ text: label + ': ', bold: true }), new TextRun({ text: value && String(value).trim() ? String(value) : '—' })] });
+
+    // ----- Title + audit-plan header -----
+    kids.push(new Paragraph({ text: `${standardName} — Audit Report`, heading: HeadingLevel.HEADING_1, alignment: AlignmentType.CENTER, spacing: { after: 200 } }));
+    kids.push(
+      info('Audit Number', audit.audit_number),
+      info('Standard / Criteria', audit.audit_criteria || standardName),
+      info('Package / Site', pkgLabel(audit)),
+      info('Auditee / Department', [audit.auditee, audit.department].filter(Boolean).join(' / ')),
+      info('Objective', audit.objective),
+      info('Lead Auditor', audit.auditor_name),
+      info('Audit Date', audit.audit_date ? new Date(audit.audit_date).toLocaleDateString() : (audit.scheduled_date ? new Date(audit.scheduled_date).toLocaleDateString() : '')),
+    );
+
+    // ----- Summary -----
+    kids.push(H('Summary of Findings'));
+    const sCell = (text: string, color = '000000', bold = true) => new TableCell({ verticalAlign: VerticalAlign.CENTER, children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text, bold, color, size: 20 })] })] });
+    const sLabel = (text: string) => new TableCell({ shading: { fill: 'F5F5F5' }, verticalAlign: VerticalAlign.CENTER, children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text, size: 16, color: '444444' })] })] });
+    kids.push(new Table({ width: { size: 100, type: WidthType.PERCENTAGE }, rows: [
+      new TableRow({ children: [sLabel('Conforming'), sLabel('Nonconformity (Major/Minor)'), sLabel('OFI'), sLabel('N/A'), sLabel('Not Verified'), sLabel('Conformance %')] }),
+      new TableRow({ children: [
+        sCell(String(conforming), '008000'),
+        sCell(`${nc}  (${major}/${minor})`, 'C00000'),
+        sCell(String(ofi), '0070C0'),
+        sCell(String(na)),
+        sCell(String(nv), 'ED7D31'),
+        sCell(conformancePct != null ? `${conformancePct}%` : '—', '1F4E79'),
+      ] }),
+    ] }));
+
+    // ----- Group by clause (category) -----
+    const groups: { code: string; name: string; rows: any[] }[] = [];
+    const gi = new Map<string, number>();
+    for (const r of rows) {
+      const key = `${r.category_code}|${r.category_name}`;
+      if (!gi.has(key)) { gi.set(key, groups.length); groups.push({ code: r.category_code || '', name: r.category_name || '', rows: [] }); }
+      groups[gi.get(key)!].rows.push(r);
+    }
+
+    // ----- Conformance by clause -----
+    kids.push(H('Conformance by Clause'));
+    const clauseRows = [new TableRow({ tableHeader: true, children: [hCell('Clause', 46), hCell('Items', 12), hCell('Conf.', 12), hCell('NC', 10), hCell('OFI', 10), hCell('Conf. %', 10)] })];
+    for (const g of groups) {
+      let gc = 0, gnc = 0, gofi = 0;
+      for (const r of g.rows) { if (r.status === 'C') gc++; else if (r.status === 'NC') gnc++; else if (r.status === 'OFI') gofi++; }
+      const gd = gc + gnc; const gpct = gd > 0 ? Math.round((gc / gd) * 1000) / 10 : null;
+      const cell = (t: string, color = '000000') => new TableCell({ verticalAlign: VerticalAlign.CENTER, children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: t, size: 18, color })] })] });
+      clauseRows.push(new TableRow({ children: [
+        new TableCell({ verticalAlign: VerticalAlign.CENTER, children: [new Paragraph({ children: [new TextRun({ text: `${g.code}. ${g.name}`, size: 18 })] })] }),
+        cell(String(gc + gnc)), cell(String(gc), '008000'), cell(String(gnc), 'C00000'), cell(String(gofi), '0070C0'), cell(gpct != null ? `${gpct}%` : '—'),
+      ] }));
+    }
+    kids.push(new Table({ width: { size: 100, type: WidthType.PERCENTAGE }, rows: clauseRows }));
+
+    // ----- Detailed checklist by clause -----
+    kids.push(H('Detailed Checklist by Clause'));
+    for (const g of groups) {
+      kids.push(new Paragraph({ spacing: { before: 240, after: 80 }, keepNext: true, children: [new TextRun({ text: `${g.code}. ${g.name}`, bold: true, size: 24, color: '1F4E79' })] }));
+      const header = new TableRow({ tableHeader: true, children: [hCell('S.No', 5), hCell('Clause', 10), hCell('Audit Question', 34), hCell('Objective Evidence', 20), hCell('Status', 11), hCell('Observation / Remarks', 20)] });
+      const trows = g.rows.map((r: any, idx: number) => {
+        const meta = isoMeta[r.status] || { label: r.status || '-', color: '000000' };
+        const shade = idx % 2 === 0 ? 'FFFFFF' : 'F5F5F5';
+        const c = (children: Paragraph[]) => new TableCell({ shading: { fill: shade }, verticalAlign: VerticalAlign.TOP, children });
+        const obs = [r.observation, r.remarks].filter(Boolean).join(' — ');
+        return new TableRow({ children: [
+          c([new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: String(idx + 1), size: 16 })] })]),
+          c([new Paragraph({ children: [new TextRun({ text: r.standard_reference || r.section_code || '', size: 16 })] })]),
+          c([new Paragraph({ children: [new TextRun({ text: (r.audit_point || '') + (r.is_custom ? '  [Added]' : ''), size: 16 })] })]),
+          c([new Paragraph({ children: [new TextRun({ text: r.evidence_required || '', size: 16, color: '666666' })] })]),
+          c([new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: meta.label, bold: true, color: meta.color, size: 16 })] })]),
+          c([new Paragraph({ children: [new TextRun({ text: obs, size: 16 })] })]),
+        ] });
+      });
+      kids.push(new Table({ width: { size: 100, type: WidthType.PERCENTAGE }, rows: [header, ...trows] }));
+    }
+
+    // ----- Nonconformities (with evidence + severity) -----
+    kids.push(H('Nonconformities'));
+    const ncRows = rows.filter((r: any) => r.status === 'NC');
+    if (ncRows.length === 0) {
+      kids.push(new Paragraph({ children: [new TextRun({ text: 'No nonconformities were raised.', italics: true })] }));
+    } else {
+      const header = new TableRow({ tableHeader: true, children: [hCell('S.No', 5), hCell('Clause & Requirement', 33), hCell('Nonconformity (Observation)', 30), hCell('Severity', 10), hCell('Evidence', 22)] });
+      const ncTable = ncRows.map((r: any, idx: number) => new TableRow({ children: [
+        new TableCell({ verticalAlign: VerticalAlign.TOP, children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: String(idx + 1), size: 18 })] })] }),
+        new TableCell({ verticalAlign: VerticalAlign.TOP, children: [new Paragraph({ children: [new TextRun({ text: `${r.category_code}. ${r.category_name}`, bold: true, size: 18 })] }), new Paragraph({ children: [new TextRun({ text: (r.standard_reference ? `Ref: ${r.standard_reference}  ` : '') + (r.audit_point || ''), size: 18 })] })] }),
+        new TableCell({ verticalAlign: VerticalAlign.TOP, children: [new Paragraph({ children: [new TextRun({ text: r.observation || '—', size: 18 })] })] }),
+        new TableCell({ verticalAlign: VerticalAlign.CENTER, children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: severity(r.risk_rating), bold: true, color: severity(r.risk_rating) === 'Major' ? 'FF0000' : 'FFA500', size: 18 })] })] }),
+        new TableCell({ verticalAlign: VerticalAlign.CENTER, children: (evImgs(r.evidence).length ? evImgs(r.evidence) : [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: '—', color: '999999' })] })]) }),
+      ] }));
+      kids.push(new Table({ width: { size: 100, type: WidthType.PERCENTAGE }, rows: [header, ...ncTable] }));
+    }
+
+    // ----- Opportunities for Improvement -----
+    kids.push(H('Opportunities for Improvement'));
+    const ofiRows = rows.filter((r: any) => r.status === 'OFI');
+    if (ofiRows.length === 0) {
+      kids.push(new Paragraph({ children: [new TextRun({ text: 'No opportunities for improvement were noted.', italics: true })] }));
+    } else {
+      ofiRows.forEach((r: any, idx: number) => {
+        kids.push(new Paragraph({ spacing: { after: 60 }, children: [
+          new TextRun({ text: `${idx + 1}. `, bold: true }),
+          new TextRun({ text: `[${r.category_code}. ${r.category_name}${r.standard_reference ? ' / ' + r.standard_reference : ''}] `, bold: true, color: '0070C0' }),
+          new TextRun({ text: r.audit_point || '' }),
+          ...(r.observation ? [new TextRun({ text: ` — ${r.observation}`, italics: true })] : []),
+        ] }));
+      });
+    }
+
+    // ----- Conclusion -----
+    kids.push(H('Conclusion'));
+    const conclusion = nc === 0
+      ? `Based on the evidence sampled, the management system was found to CONFORM to the requirements of ${audit.audit_criteria || standardName}. No nonconformities were raised${ofi > 0 ? `; ${ofi} opportunity(ies) for improvement were noted` : ''}. Overall conformance: ${conformancePct != null ? conformancePct + '%' : 'N/A'}.`
+      : `The audit identified ${nc} nonconformity(ies) (${major} major, ${minor} minor) requiring corrective action${ofi > 0 ? `, and ${ofi} opportunity(ies) for improvement` : ''}. Overall conformance against ${audit.audit_criteria || standardName}: ${conformancePct != null ? conformancePct + '%' : 'N/A'}. Corrective actions should be implemented and verified for effectiveness before close-out.`;
+    kids.push(new Paragraph({ spacing: { after: 200 }, children: [new TextRun({ text: conclusion })] }));
+
+    // ----- Sign-off -----
+    kids.push(H('Sign-Off'));
+    const signCell = (role: string, name?: string) => new TableCell({ width: { size: 50, type: WidthType.PERCENTAGE }, verticalAlign: VerticalAlign.TOP, children: [
+      new Paragraph({ spacing: { before: 500 }, children: [new TextRun({ text: '__________________________' })] }),
+      new Paragraph({ children: [new TextRun({ text: role, bold: true })] }),
+      new Paragraph({ children: [new TextRun({ text: name || '', size: 20 })] }),
+      new Paragraph({ spacing: { before: 120 }, children: [new TextRun({ text: 'Date: __________________', size: 20 })] }),
+    ] });
+    kids.push(new Table({ width: { size: 100, type: WidthType.PERCENTAGE }, rows: [new TableRow({ children: [signCell('Lead Auditor', audit.auditor_name), signCell('Auditee / Management Representative', audit.auditee)] })] }));
+
+    const doc = new Document({ sections: [{ properties: {}, children: kids }] });
+    const buffer = await Packer.toBuffer(doc);
+    const fileName = `${audit.audit_number}-Quality-Report.docx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(buffer);
+  };
+
   // Export audit to Word document with embedded photos
   exportToWord = async (req: AuthRequest, res: Response, next: NextFunction) => {
     try {
@@ -1234,9 +1871,13 @@ export class AuditController {
       // Get audit details
       const auditResult = await db.query(
         `SELECT a.*, p.code as package_code, p.name as package_name,
+               ps.code as section_code, ps.name as section_name,
+               (SELECT fy_start_month FROM projects WHERE id = p.project_id) AS fy_start_month,
+               COALESCE(NULLIF(TRIM(p.contractor_name), ''), NULLIF(TRIM(ps.contractor_name), '')) as contractor_display,
                 u.name as auditor_name
          FROM audits a
          JOIN packages p ON a.package_id = p.id
+         LEFT JOIN project_sections ps ON p.section_id = ps.id
          LEFT JOIN users u ON a.auditor_id = u.id
          WHERE a.id = $1`,
         [id]
@@ -1247,6 +1888,12 @@ export class AuditController {
       }
 
       const audit = auditResult.rows[0];
+
+      // ISO / Quality audits get a dedicated report (ISO 19011 style: audit-plan
+      // header, conformance summary, findings by clause, OFIs, conclusion, sign-off).
+      if ((audit.checklist_type || 'EHS') !== 'EHS') {
+        return await this.buildIsoWordReport(audit, id, res);
+      }
 
       // Get NC responses with evidence
       const ncResponses = await db.query(
@@ -1300,7 +1947,7 @@ export class AuditController {
         new Paragraph({
           children: [
             new TextRun({ text: 'Package: ', bold: true }),
-            new TextRun({ text: `${audit.package_code} - ${audit.package_name}` }),
+            new TextRun({ text: pkgLabel(audit) }),
           ],
           spacing: { after: 100 },
         }),
@@ -1475,7 +2122,7 @@ export class AuditController {
                 verticalAlign: VerticalAlign.CENTER,
                 children: [new Paragraph({ children: [new TextRun({ text: `${g.code}. ${g.name}`, size: 18 })] })],
               }),
-              numCell(String(s.total), shading),
+              numCell(String(s.c + s.nc), shading),
               numCell(String(s.c), shading, false, '008000'),
               numCell(String(s.nc), shading, false, 'C00000'),
               numCell(String(s.na), shading),
@@ -1489,7 +2136,7 @@ export class AuditController {
           new TableRow({
             children: [
               new TableCell({ shading: { fill: 'DDEBF7' }, verticalAlign: VerticalAlign.CENTER, children: [new Paragraph({ children: [new TextRun({ text: 'Overall', bold: true, size: 18 })] })] }),
-              numCell(String(overall.total), 'DDEBF7', true),
+              numCell(String(overall.c + overall.nc), 'DDEBF7', true),
               numCell(String(overall.c), 'DDEBF7', true, '008000'),
               numCell(String(overall.nc), 'DDEBF7', true, 'C00000'),
               numCell(String(overall.na), 'DDEBF7', true),
@@ -1655,7 +2302,7 @@ export class AuditController {
         }
 
         // Determine risk level (P1 = High/Critical, P2 = Low/Medium)
-        const riskLevel = response.risk_rating === 'High' || response.risk_rating === 'Critical' ? 'P1' : 'P2';
+        const riskLevel = ['P1', 'Critical', 'High'].includes(response.risk_rating) ? 'P1' : 'P2';
 
         // Reference and recommendation
         const reference = `${response.section_code || ''}: ${response.audit_point || ''}`;
@@ -1738,8 +2385,11 @@ export class AuditController {
         }),
         new Paragraph({
           children: [
+            // Total = only the items that count toward compliance (Compliant +
+            // Non-Compliant). NA / Not-Verified / Removed / unanswered are excluded,
+            // so the numbers below always add up to this total.
             new TextRun({ text: 'Total Items: ', bold: true }),
-            new TextRun({ text: String(audit.total_items || 0) }),
+            new TextRun({ text: String((audit.compliant_count || 0) + (audit.non_compliant_count || 0)) }),
           ],
           spacing: { after: 100 },
         }),
@@ -1788,6 +2438,158 @@ export class AuditController {
     }
   };
 
+  /**
+   * ISO / Quality findings report (Word, A3 landscape) — the ISO variant of
+   * exportNCReport. Lists Nonconformities (clause · requirement · observation ·
+   * evidence · Major/Minor severity · corrective action + blank follow-up columns),
+   * a conformance summary, and a separate Opportunities for Improvement list.
+   */
+  private buildIsoNcReport = async (audit: any, id: string, res: Response) => {
+    const ctRes = await db.query(`SELECT name FROM checklist_types WHERE code = $1`, [audit.checklist_type]);
+    const standardName = ctRes.rows[0]?.name || audit.checklist_type;
+    const auditDate = audit.audit_date ? new Date(audit.audit_date) : new Date();
+    const monthYear = auditDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+
+    const findRes = await db.query(
+      `SELECT ar.status, ar.observation, ar.remarks, ar.risk_rating, ai.audit_point, ai.standard_reference,
+              s.code AS section_code, c.code AS category_code, c.name AS category_name,
+              COALESCE(json_agg(json_build_object('filePath', ae.file_path, 'fileType', ae.file_type))
+                       FILTER (WHERE ae.id IS NOT NULL), '[]') AS evidence
+       FROM audit_responses ar
+       JOIN audit_items ai ON ar.audit_item_id = ai.id
+       JOIN audit_sections s ON ai.section_id = s.id
+       JOIN audit_categories c ON s.category_id = c.id
+       LEFT JOIN audit_evidences ae ON ar.id = ae.response_id
+       WHERE ar.audit_id = $1 AND ar.status IN ('NC','OFI')
+       GROUP BY ar.id, ar.status, ar.observation, ar.remarks, ar.risk_rating, ai.audit_point, ai.standard_reference,
+                s.code, s.display_order, c.code, c.name, c.display_order, ai.sr_no
+       ORDER BY c.display_order, s.display_order, ai.sr_no`,
+      [id]
+    );
+    const ncRows = findRes.rows.filter((r: any) => r.status === 'NC');
+    const ofiRows = findRes.rows.filter((r: any) => r.status === 'OFI');
+    const severity = (rr: string) => (['P1', 'Critical', 'High'].includes(rr) ? 'Major' : 'Minor');
+
+    // Compress evidence images once.
+    const compressed = new Map<string, { data: Buffer; width: number; height: number }>();
+    const paths = new Set<string>();
+    for (const r of findRes.rows) for (const ev of (r.evidence || [])) if (ev.filePath && ev.fileType?.startsWith('image/')) paths.add(ev.filePath);
+    await Promise.all(Array.from(paths).map(async (fp) => {
+      try {
+        const full = path.resolve(fp);
+        if (!fs.existsSync(full)) return;
+        const data = await sharp(full).rotate().resize({ width: 1000, withoutEnlargement: true }).jpeg({ quality: 70 }).toBuffer();
+        const m = await sharp(data).metadata();
+        compressed.set(fp, { data, width: m.width || 1000, height: m.height || 750 });
+      } catch { logger.warn(`ISO NC report: could not compress ${fp}`); }
+    }));
+    const photoParas = (evidence: any[]): Paragraph[] => {
+      const out: Paragraph[] = [];
+      for (const ev of (evidence || [])) {
+        const img = ev.filePath && compressed.get(ev.filePath);
+        if (!img) continue;
+        const s = Math.min(150 / img.width, 120 / img.height, 1);
+        out.push(new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 60 },
+          children: [new ImageRun({ data: img.data, transformation: { width: Math.round(img.width * s), height: Math.round(img.height * s) }, type: 'jpg' })] }));
+      }
+      return out.length ? out : [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: '-', color: '999999' })] })];
+    };
+
+    const hCell = (text: string, size: number, opts: { rowSpan?: number; columnSpan?: number } = {}) =>
+      new TableCell({ width: { size, type: WidthType.PERCENTAGE }, shading: { fill: '1F4E79', type: ShadingType.CLEAR }, verticalAlign: VerticalAlign.CENTER, rowSpan: opts.rowSpan, columnSpan: opts.columnSpan,
+        children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text, bold: true, color: 'FFFFFF', size: 18 })] })] });
+
+    const tableRows: TableRow[] = [
+      new TableRow({ tableHeader: true, children: [
+        hCell('S. No', 4, { rowSpan: 2 }), hCell('Clause & Requirement', 22, { rowSpan: 2 }),
+        hCell('Nonconformity (Observation)', 22, { rowSpan: 2 }), hCell('Evidence Photos', 14, { rowSpan: 2 }),
+        hCell('Severity', 6, { rowSpan: 2 }), hCell('Corrective Action / Remarks', 16, { rowSpan: 2 }),
+        hCell('Follow up 1', 8, { columnSpan: 2 }), hCell('Follow up 2', 8, { columnSpan: 2 }),
+      ]}),
+      new TableRow({ tableHeader: true, children: [hCell('Date', 4), hCell('Status', 4), hCell('Date', 4), hCell('Status', 4)] }),
+    ];
+    const followUp = (shade: string) => [4, 4, 4, 4].map((w) => new TableCell({ width: { size: w, type: WidthType.PERCENTAGE }, shading: { fill: shade, type: ShadingType.CLEAR }, verticalAlign: VerticalAlign.TOP, children: [new Paragraph({ children: [new TextRun({ text: '', size: 18 })] })] }));
+
+    let sn = 1;
+    for (const r of ncRows) {
+      const shade = sn % 2 === 0 ? 'F5F5F5' : 'FFFFFF';
+      const sev = severity(r.risk_rating);
+      const cell = (children: Paragraph[], v: any = VerticalAlign.TOP) => new TableCell({ shading: { fill: shade, type: ShadingType.CLEAR }, verticalAlign: v, children });
+      tableRows.push(new TableRow({ children: [
+        cell([new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: String(sn), bold: true, size: 20 })] })], VerticalAlign.CENTER),
+        cell([new Paragraph({ children: [new TextRun({ text: `${r.category_code}. ${r.category_name}`, bold: true, size: 18 })] }),
+              new Paragraph({ children: [new TextRun({ text: (r.standard_reference ? `Ref: ${r.standard_reference}  ` : '') + (r.audit_point || ''), size: 18 })] })]),
+        cell([new Paragraph({ children: [new TextRun({ text: r.observation || '—', size: 18 })] })]),
+        cell(photoParas(r.evidence), VerticalAlign.CENTER),
+        cell([new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: sev, bold: true, color: sev === 'Major' ? 'FF0000' : 'FFA500', size: 20 })] })], VerticalAlign.CENTER),
+        cell(r.remarks ? [new Paragraph({ children: [new TextRun({ text: r.remarks, size: 18 })] })] : [new Paragraph({ children: [new TextRun({ text: '', size: 18 })] })]),
+        ...followUp(shade),
+      ]}));
+      sn++;
+    }
+
+    const docChildren: any[] = [];
+    docChildren.push(new Paragraph({ spacing: { before: 200, after: 300 }, children: [new TextRun({ text: 'Annexure - Audit Findings (Nonconformities)', bold: true, size: 32 })] }));
+    if (ncRows.length > 0) {
+      docChildren.push(new Table({ width: { size: 100, type: WidthType.PERCENTAGE }, rows: tableRows }));
+    } else {
+      docChildren.push(new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 400, after: 400 }, children: [new TextRun({ text: 'No nonconformities were raised for this audit.', italics: true, size: 24 })] }));
+    }
+
+    // Summary
+    const major = ncRows.filter((r: any) => severity(r.risk_rating) === 'Major').length;
+    docChildren.push(
+      new Paragraph({ spacing: { before: 400, after: 200 }, children: [new TextRun({ text: 'Summary', bold: true, size: 28 })] }),
+      new Paragraph({ spacing: { after: 100 }, children: [new TextRun({ text: 'Total Nonconformities: ', bold: true, size: 22 }), new TextRun({ text: String(ncRows.length), size: 22 })] }),
+      new Paragraph({ spacing: { after: 100 }, children: [new TextRun({ text: 'Major: ', bold: true, color: 'FF0000', size: 22 }), new TextRun({ text: String(major), size: 22 }), new TextRun({ text: '    Minor: ', bold: true, color: 'FFA500', size: 22 }), new TextRun({ text: String(ncRows.length - major), size: 22 })] }),
+      new Paragraph({ spacing: { after: 100 }, children: [new TextRun({ text: 'Opportunities for Improvement: ', bold: true, color: '0070C0', size: 22 }), new TextRun({ text: String(ofiRows.length), size: 22 })] }),
+      new Paragraph({ children: [new TextRun({ text: 'Conformance: ', bold: true, size: 22 }), new TextRun({ text: `${audit.compliance_percentage != null ? audit.compliance_percentage : 0}%`, size: 22 })] }),
+    );
+
+    // OFI list
+    docChildren.push(new Paragraph({ spacing: { before: 400, after: 150 }, children: [new TextRun({ text: 'Opportunities for Improvement', bold: true, size: 28 })] }));
+    if (ofiRows.length === 0) {
+      docChildren.push(new Paragraph({ children: [new TextRun({ text: 'None noted.', italics: true, size: 22 })] }));
+    } else {
+      ofiRows.forEach((r: any, i: number) => docChildren.push(new Paragraph({ spacing: { after: 80 }, children: [
+        new TextRun({ text: `${i + 1}. `, bold: true, size: 20 }),
+        new TextRun({ text: `[${r.category_code}. ${r.category_name}${r.standard_reference ? ' / ' + r.standard_reference : ''}] `, bold: true, color: '0070C0', size: 20 }),
+        new TextRun({ text: r.audit_point || '', size: 20 }),
+        ...(r.observation ? [new TextRun({ text: ` — ${r.observation}`, italics: true, size: 20 })] : []),
+      ] })));
+    }
+
+    // Header (logo + standard title)
+    const headerContent: Paragraph[] = [];
+    if (fs.existsSync(PROTECTHER_LOGO)) {
+      try {
+        const logoData = fs.readFileSync(PROTECTHER_LOGO);
+        let lw = 1920, lh = 540;
+        if (logoData[0] === 0x89 && logoData[1] === 0x50) { lw = logoData.readUInt32BE(16); lh = logoData.readUInt32BE(20); }
+        const sc = Math.min(200 / lw, 60 / lh);
+        headerContent.push(new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 100 }, children: [new ImageRun({ data: logoData, transformation: { width: Math.round(lw * sc), height: Math.round(lh * sc) }, type: 'png' })] }));
+      } catch { logger.warn('ISO NC report: could not load logo'); }
+    }
+    headerContent.push(
+      new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 100 }, children: [new TextRun({ text: `${standardName} — Audit Findings`, bold: true, size: 32, color: '1F4E79' })] }),
+      new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 50 }, children: [new TextRun({ text: `${audit.project_name || 'Project'} | ${monthYear}`, size: 22, color: '666666' })] }),
+      new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: `Package: ${pkgLabel(audit)}${audit.auditee ? '  |  Auditee: ' + audit.auditee : ''}`, size: 20, color: '888888' })] }),
+    );
+
+    const doc = new Document({ sections: [{
+      properties: { page: { size: { orientation: PageOrientation.LANDSCAPE, width: convertMillimetersToTwip(297), height: convertMillimetersToTwip(420) }, margin: { top: convertInchesToTwip(1), bottom: convertInchesToTwip(0.75), left: convertInchesToTwip(0.5), right: convertInchesToTwip(0.5) } } },
+      headers: { default: new Header({ children: headerContent }) },
+      footers: { default: new Footer({ children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: 'PROTECTHER Safety Consultants | ', size: 18, color: '666666' }), new TextRun({ text: 'Page ', size: 18 }), new TextRun({ children: [PageNumber.CURRENT], size: 18 }), new TextRun({ text: ' of ', size: 18 }), new TextRun({ children: [PageNumber.TOTAL_PAGES], size: 18 })] })] }) },
+      children: docChildren,
+    }] });
+
+    const buffer = await Packer.toBuffer(doc);
+    const fileName = `Audit-Findings-${audit.audit_number}-${monthYear.replace(' ', '-')}.docx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(buffer);
+  };
+
   // Export NC Observations Report - Professional format with logos and page numbers
   exportNCReport = async (req: AuthRequest, res: Response, next: NextFunction) => {
     try {
@@ -1799,10 +2601,14 @@ export class AuditController {
       // has no project still resolves instead of a misleading 404)
       const auditResult = await db.query(
         `SELECT a.*, p.code as package_code, p.name as package_name,
+               ps.code as section_code, ps.name as section_name,
+               (SELECT fy_start_month FROM projects WHERE id = p.project_id) AS fy_start_month,
+               COALESCE(NULLIF(TRIM(p.contractor_name), ''), NULLIF(TRIM(ps.contractor_name), '')) as contractor_display,
                 pr.name as project_name, pr.client_name,
                 u.name as auditor_name
          FROM audits a
          JOIN packages p ON a.package_id = p.id
+         LEFT JOIN project_sections ps ON p.section_id = ps.id
          LEFT JOIN projects pr ON p.project_id = pr.id
          LEFT JOIN users u ON a.auditor_id = u.id
          WHERE a.id = $1`,
@@ -1814,6 +2620,13 @@ export class AuditController {
       }
 
       const audit = auditResult.rows[0];
+
+      // ISO / Quality audits get an ISO-styled findings report (Nonconformity
+      // terminology, Major/Minor severity, clause refs, OFI list).
+      if ((audit.checklist_type || 'EHS') !== 'EHS') {
+        return await this.buildIsoNcReport(audit, id, res);
+      }
+
       const auditDate = audit.audit_date ? new Date(audit.audit_date) : new Date();
       const monthYear = auditDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 
@@ -1921,14 +2734,16 @@ export class AuditController {
           tableHeader: true,
           height: { value: 400, rule: 'atLeast' as const },
           children: [
-            hCell('S.No', 4, { rowSpan: 2 }),
-            hCell('EVIDENCE PHOTOS', 14, { rowSpan: 2 }),
-            hCell('Risk Level', 5, { rowSpan: 2 }),
-            hCell('Reference & Recommendation', 20, { rowSpan: 2 }),
-            hCell('Evidence Photos & Remarks', 15, { rowSpan: 2 }),
-            hCell('Follow up 1', 15, { columnSpan: 2 }),
-            hCell('Follow up 2', 15, { columnSpan: 2 }),
-            hCell('Remark', 12, { rowSpan: 2 }),
+            hCell('S. No', 3, { rowSpan: 2 }),
+            hCell('Reference Clause No.', 15, { rowSpan: 2 }),
+            hCell('Observations', 16, { rowSpan: 2 }),
+            hCell('Evidence Photos', 12, { rowSpan: 2 }),
+            hCell('Risk Level', 4, { rowSpan: 2 }),
+            hCell('Recommendation', 16, { rowSpan: 2 }),
+            hCell('Evidence Photos & Remarks', 12, { rowSpan: 2 }),
+            hCell('Follow up 1', 8, { columnSpan: 2 }),
+            hCell('Follow up 2', 8, { columnSpan: 2 }),
+            hCell('Remark', 6, { rowSpan: 2 }),
           ],
         })
       );
@@ -1937,10 +2752,10 @@ export class AuditController {
           tableHeader: true,
           height: { value: 300, rule: 'atLeast' as const },
           children: [
-            hCell('Date', 6),
-            hCell('Open / close', 9),
-            hCell('Date', 6),
-            hCell('Open / close', 9),
+            hCell('Date', 4),
+            hCell('Open / close', 4),
+            hCell('Date', 4),
+            hCell('Open / close', 4),
           ],
         })
       );
@@ -1949,7 +2764,7 @@ export class AuditController {
       // Left empty on purpose so the date and remark can be written by hand on
       // each follow-up visit. Widths match the sub-header above.
       const followUpCells = (rowShading: string) =>
-        [6, 9, 6, 9].map(
+        [4, 4, 4, 4].map(
           (w) =>
             new TableCell({
               width: { size: w, type: WidthType.PERCENTAGE },
@@ -1965,10 +2780,11 @@ export class AuditController {
         const evidence = response.evidence || [];
         const imagePhotos: any[] = [];
 
-        // Load evidence photos for left column (first 2 photos max)
+        // Load ALL evidence photos into the single EVIDENCE PHOTOS column so that
+        // every photo for one NC sits in the same cell. (Previously photos were
+        // split odd→left / even→right, scattering the 2nd photo into the
+        // "Evidence Photos & Remarks" column and confusing readers.)
         const leftPhotos: any[] = [];
-        const rightPhotos: any[] = [];
-        let photoIndex = 0;
 
         for (const photo of evidence) {
           if (photo.filePath && photo.fileType && photo.fileType.startsWith('image/')) {
@@ -1977,25 +2793,19 @@ export class AuditController {
               // Scale to fit max 140x120 while preserving aspect ratio
               const scaled = scaleImage(imageInfo.width, imageInfo.height, 140, 120);
 
-              const photoParagraph = new Paragraph({
-                alignment: AlignmentType.CENTER,
-                spacing: { after: 100 },
-                children: [
-                  new ImageRun({
-                    data: imageInfo.data,
-                    transformation: { width: scaled.width, height: scaled.height },
-                    type: 'jpg',
-                  }),
-                ],
-              });
-
-              // Distribute photos: odd to left, even to right
-              if (photoIndex % 2 === 0) {
-                leftPhotos.push(photoParagraph);
-              } else {
-                rightPhotos.push(photoParagraph);
-              }
-              photoIndex++;
+              leftPhotos.push(
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  spacing: { after: 100 },
+                  children: [
+                    new ImageRun({
+                      data: imageInfo.data,
+                      transformation: { width: scaled.width, height: scaled.height },
+                      type: 'jpg',
+                    }),
+                  ],
+                })
+              );
             }
           }
         }
@@ -2009,65 +2819,24 @@ export class AuditController {
             })
           );
         }
-        if (rightPhotos.length === 0 && photoIndex > 0) {
-          // Only add placeholder if we have some photos but none for right
-          rightPhotos.push(
-            new Paragraph({
-              alignment: AlignmentType.CENTER,
-              children: [new TextRun({ text: '-', color: '666666' })],
-            })
-          );
-        } else if (rightPhotos.length === 0) {
-          rightPhotos.push(
-            new Paragraph({
-              alignment: AlignmentType.CENTER,
-              children: [new TextRun({ text: 'No photo', italics: true, color: '666666' })],
-            })
-          );
-        }
 
         // Determine risk level: High/Critical -> P1, Major/Minor -> P2
         // (unified with exportToWord's mapping)
-        const riskRating = response.risk_rating || 'Major';
-        const isP1 = riskRating === 'Critical' || riskRating === 'High';
+        const riskRating = response.risk_rating || 'P2';
+        const isP1 = ['P1', 'Critical', 'High'].includes(riskRating);
         const riskLevelText = isP1 ? 'P1' : 'P2';
         const riskColor = isP1 ? 'FF0000' : 'FF8C00'; // Red for P1, Orange for P2
 
-        // Build reference & recommendation content
-        const refChildren: Paragraph[] = [];
-
-        // Category and observation
-        refChildren.push(
+        // REFERENCE CLAUSE NO. column: category (bold) + the standard clause.
+        const refClauseChildren: Paragraph[] = [
           new Paragraph({
-            spacing: { after: 80 },
-            children: [
-              new TextRun({ text: `${response.category_name}`, bold: true, size: 20 }),
-            ],
-          })
-        );
-
-        // Audit point (observation)
-        if (response.observation) {
-          refChildren.push(
-            new Paragraph({
-              spacing: { after: 80 },
-              children: [new TextRun({ text: response.observation, size: 20 })],
-            })
-          );
-        } else if (response.audit_point) {
-          refChildren.push(
-            new Paragraph({
-              spacing: { after: 80 },
-              children: [new TextRun({ text: response.audit_point, size: 20 })],
-            })
-          );
-        }
-
-        // Standard reference
+            spacing: { after: 60 },
+            children: [new TextRun({ text: response.category_name || '', bold: true, size: 18 })],
+          }),
+        ];
         if (response.standard_reference) {
-          refChildren.push(
+          refClauseChildren.push(
             new Paragraph({
-              spacing: { before: 60, after: 60 },
               children: [
                 new TextRun({ text: 'Reference: ', bold: true, size: 18 }),
                 new TextRun({ text: response.standard_reference, italics: true, size: 18 }),
@@ -2076,11 +2845,24 @@ export class AuditController {
           );
         }
 
-        // Build remarks column content
-        const remarksChildren: Paragraph[] = [];
+        // OBSERVATIONS column: the auditor's finding.
+        const observationChildren: Paragraph[] = [
+          new Paragraph({
+            children: [new TextRun({ text: response.observation || '—', size: 18 })],
+          }),
+        ];
 
-        // Add photos to remarks column
-        remarksChildren.push(...rightPhotos);
+        // RECOMMENDATION column: the checkpoint / requirement (what should be).
+        const recommendationChildren: Paragraph[] = [
+          new Paragraph({
+            children: [new TextRun({ text: response.audit_point || '', size: 18 })],
+          }),
+        ];
+
+        // Build remarks column content. Photos now all live in the EVIDENCE
+        // PHOTOS column, so this column holds remarks only (otherwise left blank
+        // for hand-written follow-up closure notes).
+        const remarksChildren: Paragraph[] = [];
 
         // Add remarks text if present
         if (response.remarks) {
@@ -2098,61 +2880,38 @@ export class AuditController {
         // Alternate row background for better readability
         const rowShading = serialNo % 2 === 0 ? 'F5F5F5' : 'FFFFFF';
 
-        // Create data row
+        // Create data row — columns: S.No | Reference Clause No. | Observations |
+        // Evidence Photos | Risk Level | Recommendation | Evidence Photos & Remarks
+        // | Follow up 1 (Date|Open/close) | Follow up 2 (Date|Open/close) | Remark
+        const cell = (children: Paragraph[], valign: typeof VerticalAlign.TOP | typeof VerticalAlign.CENTER = VerticalAlign.TOP) =>
+          new TableCell({
+            shading: { fill: rowShading, type: ShadingType.CLEAR },
+            verticalAlign: valign,
+            children,
+          });
         const dataRow = new TableRow({
           children: [
-            // S.No
-            new TableCell({
-              shading: { fill: rowShading, type: ShadingType.CLEAR },
-              verticalAlign: VerticalAlign.CENTER,
-              children: [
-                new Paragraph({
-                  alignment: AlignmentType.CENTER,
-                  children: [new TextRun({ text: String(serialNo), bold: true, size: 22 })],
-                }),
-              ],
-            }),
-            // Evidence Photos (left column)
-            new TableCell({
-              shading: { fill: rowShading, type: ShadingType.CLEAR },
-              verticalAlign: VerticalAlign.CENTER,
-              children: leftPhotos,
-            }),
+            // S. No
+            cell([new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: String(serialNo), bold: true, size: 22 })] })], VerticalAlign.CENTER),
+            // Reference Clause No.
+            cell(refClauseChildren),
+            // Observations
+            cell(observationChildren),
+            // Evidence Photos
+            cell(leftPhotos, VerticalAlign.CENTER),
             // Risk Level
-            new TableCell({
-              shading: { fill: rowShading, type: ShadingType.CLEAR },
-              verticalAlign: VerticalAlign.CENTER,
-              children: [
-                new Paragraph({
-                  alignment: AlignmentType.CENTER,
-                  children: [
-                    new TextRun({ text: riskLevelText, bold: true, color: riskColor, size: 24 }),
-                  ],
-                }),
-              ],
-            }),
-            // Reference & Recommendation
-            new TableCell({
-              shading: { fill: rowShading, type: ShadingType.CLEAR },
-              verticalAlign: VerticalAlign.TOP,
-              children: refChildren,
-            }),
+            cell([new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: riskLevelText, bold: true, color: riskColor, size: 24 })] })], VerticalAlign.CENTER),
+            // Recommendation
+            cell(recommendationChildren),
             // Evidence Photos & Remarks
-            new TableCell({
-              shading: { fill: rowShading, type: ShadingType.CLEAR },
-              verticalAlign: VerticalAlign.TOP,
-              children: remarksChildren.length > 0 ? remarksChildren : [
-                new Paragraph({
-                  alignment: AlignmentType.CENTER,
-                  children: [new TextRun({ text: '-', color: '666666' })],
-                }),
-              ],
-            }),
-            // Follow up 1 & 2 — Date | Remark (blank, filled in by hand on revisits)
+            cell(remarksChildren.length > 0 ? remarksChildren : [
+              new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: '-', color: '666666' })] }),
+            ]),
+            // Follow up 1 & 2 — Date | Open/close (blank, filled by hand on revisits)
             ...followUpCells(rowShading),
-            // Trailing Remark column (blank, for a final hand-written remark)
+            // Trailing Remark column (blank)
             new TableCell({
-              width: { size: 12, type: WidthType.PERCENTAGE },
+              width: { size: 6, type: WidthType.PERCENTAGE },
               shading: { fill: rowShading, type: ShadingType.CLEAR },
               verticalAlign: VerticalAlign.TOP,
               children: [new Paragraph({ children: [new TextRun({ text: '', size: 18 })] })],
@@ -2179,7 +2938,7 @@ export class AuditController {
           spacing: { before: 200, after: 300 },
           alignment: AlignmentType.LEFT,
           children: [
-            new TextRun({ text: '9. NC Observations', bold: true, size: 32 }),
+            new TextRun({ text: 'Annexure - Audit Findings', bold: true, size: 32 }),
           ],
         })
       );
@@ -2207,9 +2966,9 @@ export class AuditController {
         })
       );
 
-      // Count P1 and P2 (same mapping as the Risk Level column: Critical/High = P1)
+      // Count P1 and P2 (same mapping as the Risk Level column; legacy Critical/High = P1)
       const p1Count = ncResponses.rows.filter(
-        (r: any) => r.risk_rating === 'Critical' || r.risk_rating === 'High'
+        (r: any) => ['P1', 'Critical', 'High'].includes(r.risk_rating)
       ).length;
       const p2Count = ncResponses.rows.length - p1Count;
 
@@ -2224,14 +2983,14 @@ export class AuditController {
         new Paragraph({
           spacing: { after: 100 },
           children: [
-            new TextRun({ text: 'P1 (Critical/High): ', bold: true, color: 'FF0000', size: 22 }),
+            new TextRun({ text: 'P1 (High priority): ', bold: true, color: 'FF0000', size: 22 }),
             new TextRun({ text: String(p1Count), size: 22 }),
           ],
         }),
         new Paragraph({
           spacing: { after: 100 },
           children: [
-            new TextRun({ text: 'P2 (Major/Minor): ', bold: true, color: 'FF8C00', size: 22 }),
+            new TextRun({ text: 'P2 (Low priority): ', bold: true, color: 'FF8C00', size: 22 }),
             new TextRun({ text: String(p2Count), size: 22 }),
           ],
         })
@@ -2310,7 +3069,7 @@ export class AuditController {
           alignment: AlignmentType.CENTER,
           children: [
             new TextRun({
-              text: `Package: ${audit.package_code} - ${audit.package_name}`,
+              text: `Package: ${pkgLabel(audit)}`,
               size: 20,
               color: '888888',
             }),
@@ -2324,14 +3083,16 @@ export class AuditController {
           {
             properties: {
               page: {
-                // Landscape A4 — the extra width gives the Follow-up 1/2
-                // columns room without cramping the others. Pass the A4
-                // portrait dimensions (210 x 297mm); the docx library swaps
-                // width/height itself when orientation is LANDSCAPE.
+                // Landscape A3 (420 x 297mm) — the extra width fits the 10-column
+                // Audit Findings layout (Reference Clause / Observations / Photos /
+                // Risk / Recommendation / Remarks / Follow-up 1&2 / Remark) without
+                // cramping. Pass A3 portrait dims (297 x 420mm); the docx library
+                // swaps width/height itself when orientation is LANDSCAPE. A3 is the
+                // largest practical size — bigger (A2/A1) won't print on office/site printers.
                 size: {
                   orientation: PageOrientation.LANDSCAPE,
-                  width: convertMillimetersToTwip(210),
-                  height: convertMillimetersToTwip(297),
+                  width: convertMillimetersToTwip(297),
+                  height: convertMillimetersToTwip(420),
                 },
                 margin: {
                   top: convertInchesToTwip(1),
@@ -2375,11 +3136,268 @@ export class AuditController {
 
       // Generate buffer and send response
       const buffer = await Packer.toBuffer(doc);
-      const fileName = `NC-Observations-${audit.audit_number}-${monthYear.replace(' ', '-')}.docx`;
+      const fileName = `Audit-Findings-${audit.audit_number}-${monthYear.replace(' ', '-')}.docx`;
 
       res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
       res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
       res.send(buffer);
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  /**
+   * ISO / Quality findings sheet (.xlsx) — the ISO variant of exportNCExcel. Lists
+   * Nonconformities (Major/Minor) and OFIs with clause refs + embedded photos.
+   */
+  private buildIsoNcExcel = async (audit: any, id: string, res: Response) => {
+    const findRes = await db.query(
+      `SELECT ar.status, ar.observation, ar.risk_rating, ar.remarks, ai.audit_point, ai.standard_reference,
+              c.code AS category_code, c.name AS category_name,
+              COALESCE(json_agg(json_build_object('filePath', ae.file_path))
+                       FILTER (WHERE ae.id IS NOT NULL AND ae.file_type LIKE 'image/%'), '[]') AS evidence
+       FROM audit_responses ar
+       JOIN audit_items ai ON ar.audit_item_id = ai.id
+       JOIN audit_sections s ON ai.section_id = s.id
+       JOIN audit_categories c ON s.category_id = c.id
+       LEFT JOIN audit_evidences ae ON ar.id = ae.response_id
+       WHERE ar.audit_id = $1 AND ar.status IN ('NC','OFI')
+       GROUP BY ar.id, ar.status, ar.observation, ar.risk_rating, ar.remarks, ai.audit_point, ai.standard_reference,
+                c.code, c.name, c.display_order, s.display_order, ai.sr_no
+       ORDER BY (ar.status='NC') DESC, c.display_order, s.display_order, ai.sr_no`,
+      [id]
+    );
+    const severity = (rr: string) => (['P1', 'Critical', 'High'].includes(rr) ? 'Major' : 'Minor');
+
+    const compressed = new Map<string, { data: Buffer; width: number; height: number }>();
+    const imgPaths = new Set<string>();
+    for (const r of findRes.rows) for (const ev of (r.evidence || [])) if (ev.filePath) imgPaths.add(ev.filePath);
+    await Promise.all(Array.from(imgPaths).map(async (fp) => {
+      try {
+        const full = path.resolve(fp);
+        if (!fs.existsSync(full)) return;
+        const data = await sharp(full).rotate().resize({ width: 500, withoutEnlargement: true }).jpeg({ quality: 70 }).toBuffer();
+        const m = await sharp(data).metadata();
+        compressed.set(fp, { data, width: m.width || 500, height: m.height || 375 });
+      } catch { logger.warn(`ISO NC excel: could not compress ${fp}`); }
+    }));
+
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Audit Findings', { views: [{ state: 'frozen', ySplit: 1 }] });
+    ws.columns = [
+      { header: 'S. No', key: 'sno', width: 6 },
+      { header: 'Type', key: 'type', width: 14 },
+      { header: 'Clause & Requirement', key: 'ref', width: 40 },
+      { header: 'Observation', key: 'obs', width: 34 },
+      { header: 'Evidence Photos', key: 'photo', width: 24 },
+      { header: 'Corrective Action / Remarks', key: 'remarks', width: 28 },
+      { header: 'Follow up 1 Date', key: 'fu1d', width: 14 },
+      { header: 'Follow up 1 Status', key: 'fu1o', width: 16 },
+      { header: 'Follow up 2 Date', key: 'fu2d', width: 14 },
+      { header: 'Follow up 2 Status', key: 'fu2o', width: 16 },
+    ];
+    const header = ws.getRow(1);
+    header.height = 30;
+    header.eachCell((cell) => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E79' } };
+      cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+      cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+    });
+
+    const PHOTO_COL = 4; // 0-based index of "Evidence Photos"
+    let sno = 1;
+    for (const r of findRes.rows) {
+      const isNC = r.status === 'NC';
+      const typeText = isNC ? severity(r.risk_rating) + ' NC' : 'OFI';
+      const row = ws.addRow({
+        sno,
+        type: typeText,
+        ref: `${r.category_code}. ${r.category_name}\nRef: ${r.standard_reference || ''}\n${r.audit_point || ''}`,
+        obs: r.observation || '—',
+        photo: '',
+        remarks: r.remarks || '',
+      });
+      row.alignment = { vertical: 'top', wrapText: true };
+      const typeCell = row.getCell(2);
+      typeCell.font = { bold: true, color: { argb: isNC ? (severity(r.risk_rating) === 'Major' ? 'FFFF0000' : 'FFFF8C00') : 'FF0070C0' } };
+      typeCell.alignment = { vertical: 'middle', horizontal: 'center' };
+
+      const photos = (r.evidence || []).map((ev: any) => compressed.get(ev.filePath)).filter(Boolean) as { data: Buffer; width: number; height: number }[];
+      let rowPx = 60;
+      if (photos.length) {
+        const scaled = photos.map((info) => { const s = Math.min(150 / info.width, 110 / info.height, 1); return { data: info.data, w: Math.round(info.width * s), h: Math.round(info.height * s) }; });
+        rowPx = scaled.reduce((sum, s) => sum + s.h + 4, 6);
+        let yPx = 3;
+        for (const s of scaled) {
+          const imgId = wb.addImage({ buffer: s.data as any, extension: 'jpeg' });
+          ws.addImage(imgId, { tl: { col: PHOTO_COL + 0.08, row: (row.number - 1) + yPx / rowPx } as any, ext: { width: s.w, height: s.h } });
+          yPx += s.h + 4;
+        }
+      } else {
+        row.getCell(5).value = 'No photo';
+        row.getCell(5).font = { italic: true, color: { argb: 'FF888888' } };
+      }
+      row.height = rowPx * 0.75;
+      sno++;
+    }
+
+    const lastRow = ws.rowCount, lastCol = ws.columnCount;
+    for (let rNum = 1; rNum <= lastRow; rNum++) {
+      for (let cNum = 1; cNum <= lastCol; cNum++) {
+        ws.getRow(rNum).getCell(cNum).border = {
+          top: { style: 'thin', color: { argb: 'FFCCCCCC' } }, bottom: { style: 'thin', color: { argb: 'FFCCCCCC' } },
+          left: { style: 'thin', color: { argb: 'FFCCCCCC' } }, right: { style: 'thin', color: { argb: 'FFCCCCCC' } },
+        };
+      }
+    }
+
+    const monthYear = (audit.audit_date ? new Date(audit.audit_date) : new Date()).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+    const fileName = `Audit-Findings-${audit.audit_number}-${monthYear.replace(' ', '-')}.xlsx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    const buf = await wb.xlsx.writeBuffer();
+    res.send(Buffer.from(buf));
+  };
+
+  // Export NC / Audit Findings as an .xlsx with EMBEDDED evidence photos —
+  // same column layout as the Word report, but in Excel (uses ExcelJS + sharp).
+  exportNCExcel = async (req: AuthRequest, res: Response, next: NextFunction) => {
+    try {
+      const { id } = req.params;
+      await assertAuditAccess(id, req);
+
+      const auditResult = await db.query(
+        `SELECT a.audit_number, a.audit_date, a.checklist_type, a.compliance_percentage,
+                p.code AS package_code, p.name AS package_name, pr.name AS project_name
+         FROM audits a JOIN packages p ON a.package_id = p.id
+         LEFT JOIN projects pr ON p.project_id = pr.id WHERE a.id = $1`,
+        [id]
+      );
+      if (auditResult.rows.length === 0) throw new AppError('Audit not found', 404);
+      const audit = auditResult.rows[0];
+
+      // ISO / Quality audits get an ISO-styled findings sheet (Nonconformity +
+      // Severity + OFI rows) instead of the EHS layout.
+      if ((audit.checklist_type || 'EHS') !== 'EHS') {
+        return await this.buildIsoNcExcel(audit, id, res);
+      }
+
+      const ncResponses = await db.query(
+        `SELECT ar.observation, ar.risk_rating, ar.remarks, ai.sr_no, ai.audit_point, ai.standard_reference,
+                s.name AS section_name, c.name AS category_name,
+                COALESCE(json_agg(json_build_object('filePath', ae.file_path))
+                         FILTER (WHERE ae.id IS NOT NULL AND ae.file_type LIKE 'image/%'), '[]') AS evidence
+         FROM audit_responses ar
+         JOIN audit_items ai ON ar.audit_item_id = ai.id
+         JOIN audit_sections s ON ai.section_id = s.id
+         JOIN audit_categories c ON s.category_id = c.id
+         LEFT JOIN audit_evidences ae ON ar.id = ae.response_id
+         WHERE ar.audit_id = $1 AND ar.status = 'NC'
+         GROUP BY ar.id, ar.observation, ar.risk_rating, ar.remarks, ai.sr_no, ai.audit_point, ai.standard_reference,
+                  s.name, s.display_order, c.name, c.display_order
+         ORDER BY c.display_order, s.display_order, ai.sr_no`,
+        [id]
+      );
+
+      // Compress every evidence image once (max 500px, JPEG q70, EXIF-rotated).
+      const compressed = new Map<string, { data: Buffer; width: number; height: number }>();
+      const imgPaths = new Set<string>();
+      for (const r of ncResponses.rows) for (const ev of (r.evidence || [])) if (ev.filePath) imgPaths.add(ev.filePath);
+      await Promise.all(Array.from(imgPaths).map(async (fp) => {
+        try {
+          const full = path.resolve(fp);
+          if (!fs.existsSync(full)) return;
+          const data = await sharp(full).rotate().resize({ width: 500, withoutEnlargement: true }).jpeg({ quality: 70 }).toBuffer();
+          const meta = await sharp(data).metadata();
+          compressed.set(fp, { data, width: meta.width || 500, height: meta.height || 375 });
+        } catch { logger.warn(`NC excel: could not compress ${fp}`); }
+      }));
+
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('Audit Findings', { views: [{ state: 'frozen', ySplit: 1 }] });
+      ws.columns = [
+        { header: 'S. No', key: 'sno', width: 6 },
+        { header: 'Reference Clause No.', key: 'ref', width: 30 },
+        { header: 'Observations', key: 'obs', width: 34 },
+        { header: 'Evidence Photos', key: 'photo', width: 24 },
+        { header: 'Risk Level', key: 'risk', width: 9 },
+        { header: 'Recommendation', key: 'rec', width: 34 },
+        { header: 'Evidence Photos & Remarks', key: 'remarks', width: 26 },
+        { header: 'Follow up 1 Date', key: 'fu1d', width: 14 },
+        { header: 'Follow up 1 Open/close', key: 'fu1o', width: 16 },
+        { header: 'Follow up 2 Date', key: 'fu2d', width: 14 },
+        { header: 'Follow up 2 Open/close', key: 'fu2o', width: 16 },
+        { header: 'Remark', key: 'remark', width: 16 },
+      ];
+      const header = ws.getRow(1);
+      header.height = 30;
+      header.eachCell((cell) => {
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E79' } };
+        cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+        cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+      });
+
+      const PHOTO_COL = 3; // 0-based index of "Evidence Photos"
+      let sno = 1;
+      for (const r of ncResponses.rows) {
+        const isP1 = ['P1', 'Critical', 'High'].includes(r.risk_rating);
+        const row = ws.addRow({
+          sno,
+          ref: `${r.category_name}\nReference: ${r.standard_reference || ''}`,
+          obs: r.observation || '—',
+          photo: '',
+          risk: isP1 ? 'P1' : 'P2',
+          rec: r.audit_point || '',
+          remarks: r.remarks ? `Remarks: ${r.remarks}` : '',
+        });
+        row.alignment = { vertical: 'top', wrapText: true };
+        const riskCell = row.getCell(5);
+        riskCell.font = { bold: true, color: { argb: isP1 ? 'FFFF0000' : 'FFFF8C00' } };
+        riskCell.alignment = { vertical: 'middle', horizontal: 'center' };
+
+        // Stack the NC's photos vertically inside the Evidence Photos cell.
+        const photos = (r.evidence || []).map((ev: any) => compressed.get(ev.filePath)).filter(Boolean) as { data: Buffer; width: number; height: number }[];
+        let rowPx = 60;
+        if (photos.length) {
+          const scaled = photos.map((info) => {
+            const s = Math.min(150 / info.width, 110 / info.height, 1);
+            return { data: info.data, w: Math.round(info.width * s), h: Math.round(info.height * s) };
+          });
+          rowPx = scaled.reduce((sum, s) => sum + s.h + 4, 6);
+          let yPx = 3;
+          for (const s of scaled) {
+            const imgId = wb.addImage({ buffer: s.data as any, extension: 'jpeg' });
+            ws.addImage(imgId, {
+              tl: { col: PHOTO_COL + 0.08, row: (row.number - 1) + yPx / rowPx } as any,
+              ext: { width: s.w, height: s.h },
+            });
+            yPx += s.h + 4;
+          }
+        } else {
+          row.getCell(4).value = 'No photo';
+          row.getCell(4).font = { italic: true, color: { argb: 'FF888888' } };
+        }
+        row.height = rowPx * 0.75; // px → points
+        sno++;
+      }
+
+      // Thin borders on all used cells for a clean grid.
+      const lastRow = ws.rowCount, lastCol = ws.columnCount;
+      for (let rNum = 1; rNum <= lastRow; rNum++) {
+        for (let cNum = 1; cNum <= lastCol; cNum++) {
+          ws.getRow(rNum).getCell(cNum).border = {
+            top: { style: 'thin', color: { argb: 'FFCCCCCC' } }, bottom: { style: 'thin', color: { argb: 'FFCCCCCC' } },
+            left: { style: 'thin', color: { argb: 'FFCCCCCC' } }, right: { style: 'thin', color: { argb: 'FFCCCCCC' } },
+          };
+        }
+      }
+
+      const monthYear = (audit.audit_date ? new Date(audit.audit_date) : new Date()).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+      const fileName = `Audit-Findings-${audit.audit_number}-${monthYear.replace(' ', '-')}.xlsx`;
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      const buf = await wb.xlsx.writeBuffer();
+      res.send(Buffer.from(buf));
     } catch (error) {
       next(error);
     }

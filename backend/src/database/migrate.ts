@@ -47,24 +47,52 @@ CREATE TABLE IF NOT EXISTS projects (
     start_date DATE,
     end_date DATE,
     status VARCHAR(20) DEFAULT 'Active',
+    fy_start_month SMALLINT NOT NULL DEFAULT 4 CHECK (fy_start_month BETWEEN 1 AND 12), -- migration 021
     settings JSONB DEFAULT '{}',
     created_by INTEGER,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
--- Packages (sites within a project)
+-- Project Sections (optional grouping level between project and package; migration 019)
+CREATE TABLE IF NOT EXISTS project_sections (
+    id SERIAL PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    code VARCHAR(20) NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    description TEXT,
+    display_order INTEGER DEFAULT 100,
+    status VARCHAR(20) NOT NULL DEFAULT 'Active',
+    contractor_name VARCHAR(255),
+    checklist_types TEXT[],
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(project_id, code)
+);
+
+-- Packages (sites within a project; optionally grouped under a project_section).
+-- Codes are unique per section (or per project when unsectioned) — indexes below (migration 020).
 CREATE TABLE IF NOT EXISTS packages (
     id SERIAL PRIMARY KEY,
     project_id INTEGER NOT NULL REFERENCES projects(id),
+    section_id INTEGER REFERENCES project_sections(id) ON DELETE SET NULL,
     code VARCHAR(10) NOT NULL,
     name VARCHAR(100) NOT NULL,
     location VARCHAR(255),
     description TEXT,
     contractor_name VARCHAR(255),
+    checklist_types TEXT[],
     status VARCHAR(20) DEFAULT 'Active',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(project_id, code)
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_packages_section_code ON packages(section_id, code) WHERE section_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_packages_project_code ON packages(project_id, code) WHERE section_id IS NULL;
+
+-- How often each package is audited against each standard (migration 021)
+CREATE TABLE IF NOT EXISTS package_audit_frequencies (
+    package_id INTEGER NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
+    checklist_type VARCHAR(20) NOT NULL,
+    frequency VARCHAR(20) NOT NULL CHECK (frequency IN ('Quarterly', 'Half-yearly', 'Yearly')),
+    PRIMARY KEY (package_id, checklist_type)
 );
 
 -- Users
@@ -93,6 +121,14 @@ CREATE TABLE IF NOT EXISTS user_project_assignments (
     is_default BOOLEAN DEFAULT false,
     assigned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(user_id, project_id)
+);
+
+-- User-Section assignments (migration 020): a user assigned to a section gets ALL its packages
+CREATE TABLE IF NOT EXISTS user_section_assignments (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    section_id INTEGER NOT NULL REFERENCES project_sections(id) ON DELETE CASCADE,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, section_id)
 );
 
 -- Audit Categories
@@ -152,6 +188,10 @@ CREATE TABLE IF NOT EXISTS audits (
     contractor_rep VARCHAR(100),
     scheduled_date DATE,
     audit_date DATE,
+    -- Period this audit covers (migration 021); NULL = one-off audit
+    period_frequency VARCHAR(20) CHECK (period_frequency IN ('Quarterly', 'Half-yearly', 'Yearly')),
+    period_index SMALLINT,
+    period_year SMALLINT,
     status VARCHAR(20) DEFAULT 'Draft'
         CHECK (status IN ('Draft', 'In Progress', 'Pending Review', 'Approved', 'Rejected')),
     total_items INTEGER DEFAULT 0,
@@ -196,7 +236,7 @@ CREATE TABLE IF NOT EXISTS audit_evidences (
     response_id INTEGER REFERENCES audit_responses(id) ON DELETE CASCADE,
     file_name VARCHAR(255) NOT NULL,
     file_path VARCHAR(500) NOT NULL,
-    file_type VARCHAR(50),
+    file_type VARCHAR(255),
     file_size INTEGER,
     uploaded_by INTEGER REFERENCES users(id),
     uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -220,7 +260,7 @@ CREATE TABLE IF NOT EXISTS audit_attachments (
     audit_id INTEGER NOT NULL REFERENCES audits(id) ON DELETE CASCADE,
     file_name VARCHAR(255) NOT NULL,
     file_path VARCHAR(500) NOT NULL,
-    file_type VARCHAR(50),
+    file_type VARCHAR(255),
     file_size INTEGER,
     description TEXT,
     uploaded_by INTEGER REFERENCES users(id),

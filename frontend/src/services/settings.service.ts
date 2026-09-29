@@ -1,5 +1,5 @@
 import api from './api';
-import type { ApiResponse, PaginatedResponse, User, Package, Role, AuditCategory } from '@/types';
+import type { ApiResponse, PaginatedResponse, User, Package, Role, AuditCategory, ChecklistTypeInfo } from '@/types';
 
 // User types - separate interface to avoid type conflicts with User
 export interface UserWithRole {
@@ -20,6 +20,12 @@ export interface UserWithRole {
     code: string;
     name: string;
   } | null;
+  // Full package-scope set (migration 011). Empty = full/multi-package auditor.
+  packages?: { id: number; code: string; name: string }[];
+  packageIds?: number[];
+  // Whole-section assignments (migration 020) — all packages in these sections, incl. future ones.
+  sections?: { id: number; code: string; name: string; contractorName?: string | null }[];
+  sectionIds?: number[];
 }
 
 export interface CreateUserData {
@@ -27,14 +33,16 @@ export interface CreateUserData {
   password: string;
   name: string;
   roleId: number;
-  packageId?: number;
+  packageIds?: number[];
+  sectionIds?: number[];
   phone?: string;
 }
 
 export interface UpdateUserData {
   name?: string;
   roleId?: number;
-  packageId?: number | null;
+  packageIds?: number[];
+  sectionIds?: number[];
   phone?: string;
   isActive?: boolean;
 }
@@ -157,8 +165,16 @@ export const settingsService = {
   },
 
   // ========== Checklist (Categories, Sections, Items) ==========
-  getCategories: async (): Promise<ApiResponse<AuditCategory[]>> => {
-    const response = await api.get<ApiResponse<AuditCategory[]>>('/audit-categories');
+  getCategories: async (type?: string): Promise<ApiResponse<AuditCategory[]>> => {
+    const response = await api.get<ApiResponse<AuditCategory[]>>('/audit-categories', {
+      params: type ? { type } : {},
+    });
+    return response.data;
+  },
+
+  // The checklist standards (EHS, ISO 9001, …) for the Checklist Management picker.
+  getChecklistTypes: async (): Promise<ApiResponse<ChecklistTypeInfo[]>> => {
+    const response = await api.get<ApiResponse<ChecklistTypeInfo[]>>('/audit-categories/types');
     return response.data;
   },
 

@@ -156,6 +156,17 @@ export class AuthController {
         data: { token: newToken },
       });
     } catch (error) {
+      // An expired/invalid token is an auth failure (401), NOT a 500. Without
+      // this, jwt.verify's TokenExpiredError/JsonWebTokenError reached the global
+      // handler as an "Internal server error" — the recurring /auth/refresh 500
+      // that logged users out (typically triggered by client/server clock skew
+      // right at the token-expiry boundary).
+      if (error instanceof jwt.TokenExpiredError) {
+        return next(new AppError('Session expired. Please log in again.', 401));
+      }
+      if (error instanceof jwt.JsonWebTokenError) {
+        return next(new AppError('Invalid token', 401));
+      }
       next(error);
     }
   };

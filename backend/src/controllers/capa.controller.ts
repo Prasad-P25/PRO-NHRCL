@@ -3,6 +3,7 @@ import { validationResult } from 'express-validator';
 import { db } from '../database/connection';
 import { AppError } from '../middleware/errorHandler';
 import { AuthRequest } from '../middleware/auth';
+import { periodLabel } from '../utils/periods';
 import { createNotification, getPackageManagers, getPackageManagersWithEmail, getUserEmail } from './notification.controller';
 import { emailService } from '../services/email.service';
 import { generateCapaNumber, withUniqueRetry } from './audit.controller';
@@ -16,7 +17,7 @@ const APP_URL = process.env.APP_URL || 'http://localhost:3000';
  */
 const assertCAPAAccess = async (capaId: string | number, req: AuthRequest) => {
   const result = await db.query(
-    `SELECT c.id, c.status, c.corrective_action, p.project_id
+    `SELECT c.id, c.status, c.corrective_action, p.project_id, a.package_id
      FROM capa c
      JOIN audit_responses ar ON c.response_id = ar.id
      JOIN audits a ON ar.audit_id = a.id
@@ -28,6 +29,15 @@ const assertCAPAAccess = async (capaId: string | number, req: AuthRequest) => {
     throw new AppError('CAPA not found', 404);
   }
   if (req.user!.roleName !== 'Super Admin' && result.rows[0].project_id !== req.projectId) {
+    throw new AppError('Access denied to this CAPA', 403);
+  }
+  // Package/section-scoped users only see CAPAs of their own packages — contractors now
+  // share one project (sections), so project scoping alone is not enough.
+  const scopeIds = req.user!.packageIds || [];
+  if (
+    req.user!.roleName !== 'Super Admin' && req.user!.roleName !== 'PMC Head' &&
+    scopeIds.length > 0 && !scopeIds.includes(result.rows[0].package_id)
+  ) {
     throw new AppError('Access denied to this CAPA', 403);
   }
   return result.rows[0];
@@ -67,10 +77,11 @@ export class CAPAController {
         filters.push(`a.package_id = $${paramIndex++}`);
         params.push(packageId);
       }
-      // Package Managers / lower roles can only see their own package
-      if (req.user!.roleName !== 'Super Admin' && req.user!.roleName !== 'PMC Head' && req.user!.packageId) {
-        filters.push(`a.package_id = $${paramIndex++}`);
-        params.push(req.user!.packageId);
+      // Package-scoped roles can only see CAPAs for their assigned package(s)
+      const capaScopeIds = req.user!.packageIds || [];
+      if (req.user!.roleName !== 'Super Admin' && req.user!.roleName !== 'PMC Head' && capaScopeIds.length > 0) {
+        filters.push(`a.package_id = ANY($${paramIndex++})`);
+        params.push(capaScopeIds);
       }
 
       const whereClause = filters.length ? ' AND ' + filters.join(' AND ') : '';
@@ -248,12 +259,14 @@ export class CAPAController {
       const result = await db.query(
         `SELECT c.*, ar.status as response_status, ai.audit_point, ai.standard_reference,
                 a.audit_number, p.code as package_code, p.name as package_name,
+                ps.code as section_code, ps.name as section_name,
                 v.name as verifier_name
          FROM capa c
          JOIN audit_responses ar ON c.response_id = ar.id
          JOIN audit_items ai ON ar.audit_item_id = ai.id
          JOIN audits a ON ar.audit_id = a.id
          JOIN packages p ON a.package_id = p.id
+         LEFT JOIN project_sections ps ON p.section_id = ps.id
          LEFT JOIN users v ON c.verified_by = v.id
          WHERE c.id = $1`,
         [id]
@@ -361,9 +374,10 @@ export class CAPAController {
         filters.push(`p.project_id = $${idx++}`);
         filterParams.push(projectId);
       }
-      if (req.user!.roleName !== 'Super Admin' && req.user!.roleName !== 'PMC Head' && req.user!.packageId) {
-        filters.push(`a.package_id = $${idx++}`);
-        filterParams.push(req.user!.packageId);
+      const statsScopeIds = req.user!.packageIds || [];
+      if (req.user!.roleName !== 'Super Admin' && req.user!.roleName !== 'PMC Head' && statsScopeIds.length > 0) {
+        filters.push(`a.package_id = ANY($${idx++})`);
+        filterParams.push(statsScopeIds);
       }
       const projectFilter = filters.length ? 'AND ' + filters.join(' AND ') : '';
 
@@ -616,8 +630,8 @@ export class CAPAController {
 
   // ---------------------------------------------------------------------------
   // Client Rectification Portal (Phase 1)
-  // A "Client" user is scoped to ONE package (users.package_id). They see only
-  // their package's NC items, upload "fixed" photos, and submit for review. An
+  // A "Client" user is scoped to their package(s) — req.user.packageIds, which
+  // includes every package of an assigned section. They see only those packages' NC items, upload "fixed" photos, and submit for review. An
   // auditor then Approves (closes the CAPA) or Rejects (sends it back).
   // ---------------------------------------------------------------------------
 
@@ -627,6 +641,9 @@ export class CAPAController {
            c.rectification_status, c.rectification_review_note, c.rectification_submitted_at,
            ai.audit_point, ai.standard_reference,
            a.audit_number, p.code as package_code, p.name as package_name,
+           ps.code as section_code, ps.name as section_name,
+           a.id as audit_id, a.period_frequency, a.period_index, a.period_year,
+           (SELECT fy_start_month FROM projects WHERE id = p.project_id) AS fy_start_month,
            ar.observation, ar.risk_rating,
            COALESCE((SELECT json_agg(json_build_object('id', e.id, 'filePath', e.file_path, 'fileName', e.file_name) ORDER BY e.id)
                      FROM audit_evidences e WHERE e.response_id = c.response_id), '[]') as problem_photos,
@@ -637,6 +654,7 @@ export class CAPAController {
     JOIN audit_items ai ON ar.audit_item_id = ai.id
     JOIN audits a ON ar.audit_id = a.id
     JOIN packages p ON a.package_id = p.id
+    LEFT JOIN project_sections ps ON p.section_id = ps.id
   `;
 
   private mapCorrection = (row: any) => ({
@@ -645,6 +663,12 @@ export class CAPAController {
     auditNumber: row.audit_number,
     packageCode: row.package_code,
     packageName: row.package_name,
+    sectionCode: row.section_code,
+    sectionName: row.section_name,
+    auditId: row.audit_id,
+    periodLabel: row.period_frequency
+      ? periodLabel({ frequency: row.period_frequency, index: row.period_index, year: row.period_year }, row.fy_start_month ?? 4)
+      : null,
     auditPoint: row.audit_point,
     standardReference: row.standard_reference,
     findingDescription: row.finding_description,
@@ -664,7 +688,8 @@ export class CAPAController {
    * Throws 403 if the Client has no package or the CAPA is in another package.
    */
   private assertClientCAPAAccess = async (capaId: string | number, req: AuthRequest) => {
-    if (!req.user!.packageId) {
+    const pkgIds = req.user!.packageIds || [];
+    if (pkgIds.length === 0) {
       throw new AppError('This client account is not linked to a package', 403);
     }
     const result = await db.query(
@@ -678,7 +703,7 @@ export class CAPAController {
     if (result.rows.length === 0) {
       throw new AppError('Correction item not found', 404);
     }
-    if (result.rows[0].package_id !== req.user!.packageId) {
+    if (!pkgIds.includes(result.rows[0].package_id)) {
       throw new AppError('Access denied to this correction item', 403);
     }
     return result.rows[0];
@@ -687,16 +712,19 @@ export class CAPAController {
   // GET /capa/my-corrections — the Client's own package NC items.
   getMyCorrections = async (req: AuthRequest, res: Response, next: NextFunction) => {
     try {
-      if (!req.user!.packageId) {
+      // All of the Client's packages: direct assignments + every package in their
+      // assigned section(s) (resolved in middleware/auth.ts).
+      const pkgIds = req.user!.packageIds || [];
+      if (pkgIds.length === 0) {
         throw new AppError('This client account is not linked to a package', 403);
       }
       const result = await db.query(
         `${CAPAController.CORRECTION_SELECT}
-         WHERE a.package_id = $1
+         WHERE a.package_id = ANY($1::int[])
          ORDER BY (c.rectification_status = 'Rejected') DESC,
                   (c.status <> 'Closed') DESC,
                   c.created_at DESC`,
-        [req.user!.packageId]
+        [pkgIds]
       );
       res.json({ success: true, data: result.rows.map(this.mapCorrection) });
     } catch (error) {
@@ -811,10 +839,11 @@ export class CAPAController {
         filters.push(`p.project_id = $${idx++}`);
         params.push(req.projectId);
       }
-      // Lower roles only see their own package
-      if (req.user!.roleName !== 'Super Admin' && req.user!.roleName !== 'PMC Head' && req.user!.packageId) {
-        filters.push(`a.package_id = $${idx++}`);
-        params.push(req.user!.packageId);
+      // Package-scoped roles only see corrections for their assigned package(s)
+      const corrScopeIds = req.user!.packageIds || [];
+      if (req.user!.roleName !== 'Super Admin' && req.user!.roleName !== 'PMC Head' && corrScopeIds.length > 0) {
+        filters.push(`a.package_id = ANY($${idx++})`);
+        params.push(corrScopeIds);
       }
       const result = await db.query(
         `${CAPAController.CORRECTION_SELECT}

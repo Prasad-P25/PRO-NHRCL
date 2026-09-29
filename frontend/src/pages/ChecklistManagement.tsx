@@ -48,11 +48,21 @@ export function ChecklistManagementPage() {
   const [dialogType, setDialogType] = useState<DialogType>(null);
   const [editingItem, setEditingItem] = useState<any>(null);
   const [formData, setFormData] = useState<any>({});
+  // Which checklist STANDARD's categories to manage (EHS / ISO9001 / …). The master
+  // checklist now holds all standards, so the list must be scoped to one at a time.
+  const [selectedType, setSelectedType] = useState<string>('EHS');
 
-  // Fetch categories
+  // The available standards for the picker.
+  const { data: typesData } = useQuery({
+    queryKey: ['checklist-types'],
+    queryFn: () => settingsService.getChecklistTypes(),
+  });
+  const checklistTypes = typesData?.data || [];
+
+  // Fetch categories FOR THE SELECTED STANDARD only.
   const { data: categoriesData, isLoading: loadingCategories } = useQuery({
-    queryKey: ['audit-categories'],
-    queryFn: () => settingsService.getCategories(),
+    queryKey: ['audit-categories', selectedType],
+    queryFn: () => settingsService.getCategories(selectedType),
   });
 
   // Fetch selected category details
@@ -147,7 +157,7 @@ export function ChecklistManagementPage() {
             type: category.type,
             displayOrder: category.displayOrder,
           }
-        : {}
+        : { type: selectedType }
     );
     setDialogType('category');
   };
@@ -216,12 +226,27 @@ export function ChecklistManagementPage() {
       <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
         <div>
           <h1 className="text-2xl font-bold">Checklist Management</h1>
-          <p className="text-muted-foreground">Manage audit categories, sections, and items</p>
+          <p className="text-muted-foreground">Manage audit categories, sections, and items — per standard</p>
         </div>
-        <Button onClick={() => openCategoryDialog()}>
-          <Plus className="mr-2 h-4 w-4" />
-          Add Category
-        </Button>
+        <div className="flex items-center gap-2">
+          <div className="w-56">
+            <Select
+              value={selectedType}
+              onValueChange={(v) => { setSelectedType(v); setSelectedCategoryId(null); }}
+            >
+              <SelectTrigger><SelectValue placeholder="Standard" /></SelectTrigger>
+              <SelectContent>
+                {checklistTypes.map((t) => (
+                  <SelectItem key={t.code} value={t.code}>{t.name}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <Button onClick={() => openCategoryDialog()}>
+            <Plus className="mr-2 h-4 w-4" />
+            Add Category
+          </Button>
+        </div>
       </div>
 
       {/* Stats */}
@@ -477,21 +502,21 @@ export function ChecklistManagementPage() {
               />
             </div>
             <div className="space-y-2">
-              <Label>Type</Label>
+              <Label>Standard *</Label>
               <Select
-                value={formData.type || ''}
+                value={formData.type || selectedType}
                 onValueChange={(v) => setFormData({ ...formData, type: v })}
               >
                 <SelectTrigger>
-                  <SelectValue placeholder="Select type" />
+                  <SelectValue placeholder="Select standard" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="Compliance">Compliance</SelectItem>
-                  <SelectItem value="System">System</SelectItem>
-                  <SelectItem value="Process">Process</SelectItem>
-                  <SelectItem value="Technical">Technical</SelectItem>
+                  {checklistTypes.map((t) => (
+                    <SelectItem key={t.code} value={t.code}>{t.name}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
+              <p className="text-xs text-muted-foreground">Which checklist standard this category belongs to.</p>
             </div>
             <div className="space-y-2">
               <Label>Description</Label>

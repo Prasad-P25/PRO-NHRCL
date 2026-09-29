@@ -9,6 +9,7 @@ import type {
   ApiResponse,
   PaginatedResponse,
   Package,
+  ChecklistTypeInfo,
 } from '@/types';
 
 export const auditService = {
@@ -23,15 +24,53 @@ export const auditService = {
     return response.data;
   },
 
+  // Audits for a package (used to detect an existing OPEN audit before creating one)
+  getPackageAudits: async (
+    packageId: number
+  ): Promise<ApiResponse<{ id: number; auditNumber: string; auditType: string; checklistType?: string; auditorName?: string; status: string; createdAt: string }[]>> => {
+    const response = await api.get<ApiResponse<any[]>>(`/packages/${packageId}/audits`);
+    return response.data;
+  },
+
   // Categories
-  getCategories: async (includeSections?: boolean): Promise<ApiResponse<AuditCategory[]>> => {
-    const params = includeSections ? { includeSections: 'true' } : {};
+  getCategories: async (includeSections?: boolean, forAuditId?: number, type?: string): Promise<ApiResponse<AuditCategory[]>> => {
+    const params: Record<string, string> = {};
+    if (includeSections) params.includeSections = 'true';
+    // Scope the checklist to an audit's date so only its effective checkpoints show.
+    if (forAuditId) params.forAuditId = String(forAuditId);
+    // Scope to a checklist standard (EHS / ISO9001 / …).
+    if (type) params.type = type;
     const response = await api.get<ApiResponse<AuditCategory[]>>('/audit-categories', { params });
+    return response.data;
+  },
+
+  // The checklist standards available to audit against (EHS, ISO 9001, …).
+  getChecklistTypes: async (): Promise<ApiResponse<ChecklistTypeInfo[]>> => {
+    const response = await api.get<ApiResponse<ChecklistTypeInfo[]>>('/audit-categories/types');
     return response.data;
   },
 
   getCategory: async (id: number): Promise<ApiResponse<AuditCategory>> => {
     const response = await api.get<ApiResponse<AuditCategory>>(`/audit-categories/${id}`);
+    return response.data;
+  },
+
+  // Per-package preset checklist (category ids). Empty = no template set.
+  getPackageCategories: async (packageId: number): Promise<ApiResponse<{ categoryIds: number[] }>> => {
+    const response = await api.get<ApiResponse<{ categoryIds: number[] }>>(
+      `/packages/${packageId}/categories`
+    );
+    return response.data;
+  },
+
+  setPackageCategories: async (
+    packageId: number,
+    categoryIds: number[]
+  ): Promise<ApiResponse<{ categoryIds: number[] }>> => {
+    const response = await api.put<ApiResponse<{ categoryIds: number[] }>>(
+      `/packages/${packageId}/categories`,
+      { categoryIds }
+    );
     return response.data;
   },
 
@@ -42,6 +81,7 @@ export const auditService = {
     packageId?: number;
     status?: string;
     auditorId?: number;
+    type?: string;
   }): Promise<PaginatedResponse<Audit>> => {
     const response = await api.get<PaginatedResponse<Audit>>('/audits', { params });
     return response.data;
@@ -95,6 +135,21 @@ export const auditService = {
     const response = await api.post<ApiResponse<{ savedCount: number }>>(
       `/audits/${auditId}/responses`,
       { responses }
+    );
+    return response.data;
+  },
+
+  // Remove / restore a whole sub-section (bulk RM + restore-to-prior-status)
+  removeSection: async (auditId: number, sectionId: number): Promise<ApiResponse<{ sectionId: number; removed: boolean }>> => {
+    const response = await api.post<ApiResponse<{ sectionId: number; removed: boolean }>>(
+      `/audits/${auditId}/sections/${sectionId}/remove`
+    );
+    return response.data;
+  },
+
+  restoreSection: async (auditId: number, sectionId: number): Promise<ApiResponse<{ sectionId: number; restored: boolean }>> => {
+    const response = await api.post<ApiResponse<{ sectionId: number; restored: boolean }>>(
+      `/audits/${auditId}/sections/${sectionId}/restore`
     );
     return response.data;
   },
@@ -192,6 +247,27 @@ export const auditService = {
       console.error('Export error:', error);
       throw error;
     }
+  },
+
+  // Export NC / Audit Findings as an .xlsx with embedded evidence photos.
+  exportNCExcel: async (auditId: number): Promise<void> => {
+    const response = await api.get(`/audits/${auditId}/export-nc-excel`, { responseType: 'blob' });
+    if (!response.data || response.data.size === 0) throw new Error('Empty response received');
+    const blob = new Blob([response.data], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    const cd = response.headers['content-disposition'];
+    let filename = `Audit-Findings-${auditId}.xlsx`;
+    const m = cd && cd.match(/filename="(.+)"/);
+    if (m) filename = m[1];
+    link.setAttribute('download', filename);
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.URL.revokeObjectURL(url);
   },
 
   // Export NC Observations Report (Professional format with photos)

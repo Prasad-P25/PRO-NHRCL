@@ -7,6 +7,8 @@ import {
   Settings,
   ChevronDown,
   Building2,
+  CalendarClock,
+  BarChart3,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAuthStore } from '@/store/authStore';
@@ -46,12 +48,25 @@ const navItems: NavItem[] = [
       { title: 'Open', href: '/capa/open' },
       { title: 'Overdue', href: '/capa/overdue' },
       { title: 'Client Submissions', href: '/rectifications' },
+      { title: 'Follow-up Audits', href: '/followups' },
     ],
   },
   {
     title: 'Reports',
     href: '/reports',
     icon: FileText,
+  },
+  {
+    title: 'Audit Programme',
+    href: '/programme',
+    icon: CalendarClock,
+    roles: ['Super Admin', 'PMC Head'],
+  },
+  {
+    title: 'Audit Analytics',
+    href: '/analytics',
+    icon: BarChart3,
+    roles: ['Super Admin', 'PMC Head'],
   },
   {
     title: 'Projects',
@@ -69,6 +84,8 @@ const navItems: NavItem[] = [
       { title: 'Users', href: '/settings/users' },
       { title: 'Roles', href: '/settings/roles' },
       { title: 'Audit Checklist', href: '/settings/checklist' },
+      { title: 'Activity Log', href: '/settings/activity' },
+      { title: 'Error Log', href: '/settings/errors' },
     ],
   },
 ];

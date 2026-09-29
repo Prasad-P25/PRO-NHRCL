@@ -13,6 +13,7 @@ import {
   Package as PackageIcon,
   Plus,
   Edit,
+  ListChecks,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -46,8 +47,11 @@ import {
 } from '@/components/ui/dialog';
 import projectService, { UpdateProjectData, ProjectUser } from '@/services/project.service';
 import settingsService from '@/services/settings.service';
+import { auditService } from '@/services/audit.service';
+import { sectionService, sectionLabel } from '@/services/section.service';
+import { groupPackagesBySection } from '@/lib/sectionGroups';
 import api from '@/services/api';
-import type { Package, ApiResponse } from '@/types';
+import type { Package, ApiResponse, ProjectSection } from '@/types';
 
 interface PackageFormData {
   code: string;
@@ -56,7 +60,30 @@ interface PackageFormData {
   description?: string;
   contractorName?: string;
   status?: 'Active' | 'Inactive';
+  sectionId?: number | null;
+  checklistTypes?: string[] | null; // null = follow the section's standards
+  frequencies?: Record<string, string>; // per standard: Quarterly / Half-yearly / Yearly (migration 021)
 }
+
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const FREQUENCY_OPTIONS = ['Quarterly', 'Half-yearly', 'Yearly'];
+
+// Section form (migration 020): a part of the project (km stretch, tower, hall, platform …)
+// owned by ONE contractor, with the
+// default standards its contract requires (none ticked = all standards).
+interface SectionFormData {
+  code: string;
+  name: string;
+  contractorName: string;
+  checklistTypes: string[];
+}
+const EMPTY_SECTION: SectionFormData = { code: '', name: '', contractorName: '', checklistTypes: [] };
+const toSectionPayload = (f: SectionFormData) => ({
+  code: f.code.trim(),
+  name: f.name.trim(),
+  contractorName: f.contractorName.trim() || null,
+  checklistTypes: f.checklistTypes.length ? f.checklistTypes : null,
+});
 
 export function ProjectSettingsPage() {
   const { id } = useParams<{ id: string }>();
@@ -94,6 +121,11 @@ export function ProjectSettingsPage() {
   const [packageError, setPackageError] = useState<string | null>(null);
   const [packageSuccess, setPackageSuccess] = useState<string | null>(null);
 
+  // Per-package preset checklist editor state
+  const [checklistPackage, setChecklistPackage] = useState<Package | null>(null);
+  const [checklistSelected, setChecklistSelected] = useState<Set<number>>(new Set());
+  const [checklistError, setChecklistError] = useState<string | null>(null);
+
   // Fetch project data
   const { data: project, isLoading: projectLoading } = useQuery({
     queryKey: ['project', projectId],
@@ -126,6 +158,94 @@ export function ProjectSettingsPage() {
     enabled: projectId > 0,
   });
 
+  // Sections for this project (optional grouping level for packages).
+  const { data: sections = [] } = useQuery({
+    queryKey: ['sections', projectId],
+    queryFn: async () => (await sectionService.getSections(projectId)).data,
+    enabled: projectId > 0,
+  });
+
+  // Section management dialog state
+  const [showSectionDialog, setShowSectionDialog] = useState(false);
+  const [editingSection, setEditingSection] = useState<ProjectSection | null>(null);
+  const [sectionForm, setSectionForm] = useState<SectionFormData>(EMPTY_SECTION);
+
+  // The audit standards (EHS / ISO 9001 / …) — for "standards required" pickers.
+  const { data: checklistTypes = [] } = useQuery({
+    queryKey: ['checklist-types'],
+    queryFn: async () => (await auditService.getChecklistTypes()).data,
+  });
+  const typeName = (code: string) => checklistTypes.find((t) => t.code === code)?.name || code;
+  const [sectionError, setSectionError] = useState<string | null>(null);
+
+  const invalidateSections = () => {
+    queryClient.invalidateQueries({ queryKey: ['sections', projectId] });
+    queryClient.invalidateQueries({ queryKey: ['packages', projectId] });
+  };
+  const createSectionMutation = useMutation({
+    mutationFn: (data: SectionFormData) => sectionService.createSection({ ...toSectionPayload(data), projectId }),
+    onSuccess: () => { invalidateSections(); setSectionForm(EMPTY_SECTION); setSectionError(null); },
+    onError: (e: any) => setSectionError(e?.response?.data?.message || 'Failed to save section'),
+  });
+  const updateSectionMutation = useMutation({
+    mutationFn: ({ id, data }: { id: number; data: SectionFormData }) => sectionService.updateSection(id, { ...toSectionPayload(data), projectId }),
+    onSuccess: () => { invalidateSections(); setEditingSection(null); setSectionForm(EMPTY_SECTION); setSectionError(null); },
+    onError: (e: any) => setSectionError(e?.response?.data?.message || 'Failed to update section'),
+  });
+  const deleteSectionMutation = useMutation({
+    mutationFn: (id: number) => sectionService.deleteSection(id, projectId),
+    onSuccess: () => { invalidateSections(); setSectionError(null); },
+    onError: (e: any) => setSectionError(e?.response?.data?.message || 'Failed to delete section'),
+  });
+
+  // All audit categories (for the per-package checklist editor)
+  const { data: allCategories } = useQuery({
+    queryKey: ['audit-categories'],
+    queryFn: async () => {
+      const response = await auditService.getCategories();
+      return response.data;
+    },
+  });
+
+  // The package currently being edited: load its existing preset checklist
+  const { data: checklistTemplate } = useQuery({
+    queryKey: ['package-categories', checklistPackage?.id],
+    queryFn: async () => {
+      const response = await auditService.getPackageCategories(checklistPackage!.id);
+      return response.data;
+    },
+    enabled: !!checklistPackage,
+  });
+  useEffect(() => {
+    if (checklistPackage && checklistTemplate) {
+      setChecklistSelected(new Set(checklistTemplate.categoryIds));
+    }
+  }, [checklistPackage, checklistTemplate]);
+
+  const saveChecklistMutation = useMutation({
+    mutationFn: ({ packageId, categoryIds }: { packageId: number; categoryIds: number[] }) =>
+      auditService.setPackageCategories(packageId, categoryIds),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['package-categories'] });
+      setChecklistPackage(null);
+      setChecklistError(null);
+      setPackageSuccess('Package checklist saved');
+      setTimeout(() => setPackageSuccess(null), 3000);
+    },
+    onError: (err: any) => {
+      setChecklistError(err?.response?.data?.message || 'Failed to save checklist');
+    },
+  });
+
+  const toggleChecklistCategory = (categoryId: number) => {
+    setChecklistSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(categoryId)) next.delete(categoryId);
+      else next.add(categoryId);
+      return next;
+    });
+  };
+
   // Update form when project loads
   useEffect(() => {
     if (project) {
@@ -138,6 +258,7 @@ export function ProjectSettingsPage() {
         startDate: project.startDate ? project.startDate.split('T')[0] : '',
         endDate: project.endDate ? project.endDate.split('T')[0] : '',
         status: status as 'Active' | 'Inactive' | 'Completed',
+        fyStartMonth: project.fyStartMonth ?? 4,
       });
     }
   }, [project]);
@@ -216,9 +337,15 @@ export function ProjectSettingsPage() {
   // Package mutations
   const createPackageMutation = useMutation({
     mutationFn: async (data: PackageFormData) => {
-      const response = await api.post<ApiResponse<Package>>('/packages', data, {
-        headers: { 'X-Project-Id': projectId.toString() },
-      });
+      // Belt-and-suspenders: pin the project in the BODY (backend prefers
+      // body.projectId over the X-Project-Id header) AND set the header. Either
+      // alone is enough; together the package can't be filed under the wrong
+      // project even if the header logic ever regresses.
+      const response = await api.post<ApiResponse<Package>>(
+        '/packages',
+        { ...data, projectId },
+        { headers: { 'X-Project-Id': projectId.toString() } }
+      );
       return response.data;
     },
     onSuccess: () => {
@@ -320,7 +447,7 @@ export function ProjectSettingsPage() {
   // Package handlers
   const handleOpenCreatePackage = () => {
     setEditingPackage(null);
-    setPackageFormData({ code: '', name: '' });
+    setPackageFormData({ code: '', name: '', sectionId: null });
     setPackageError(null);
     setShowPackageDialog(true);
   };
@@ -334,10 +461,20 @@ export function ProjectSettingsPage() {
       description: pkg.description ?? undefined,
       contractorName: pkg.contractorName ?? undefined,
       status: pkg.status,
+      sectionId: pkg.sectionId ?? null,
+      checklistTypes: pkg.checklistTypes?.length ? pkg.checklistTypes : null,
+      frequencies: { ...(pkg.frequencies || {}) },
     });
     setPackageError(null);
     setShowPackageDialog(true);
   };
+
+  const selectedPkgSection = sections.find((s) => s.id === packageFormData.sectionId) || null;
+  // Standards this package can be audited against (own override → section default → all).
+  const pkgStandardCodes = packageFormData.checklistTypes?.length
+    ? packageFormData.checklistTypes
+    : selectedPkgSection?.checklistTypes?.length ? selectedPkgSection.checklistTypes : null;
+  const pkgStandards = pkgStandardCodes ? checklistTypes.filter((t) => pkgStandardCodes.includes(t.code)) : checklistTypes;
 
   const handlePackageFormChange = (
     e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>
@@ -521,6 +658,28 @@ export function ProjectSettingsPage() {
 
                 <div className="grid gap-6 md:grid-cols-2">
                   <div className="space-y-2">
+                    <Label>Year starts in</Label>
+                    <Select
+                      value={String(formData.fyStartMonth ?? 4)}
+                      onValueChange={(v) => setFormData((prev) => ({ ...prev, fyStartMonth: parseInt(v) }))}
+                    >
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {MONTHS.map((m, i) => (
+                          <SelectItem key={m} value={String(i + 1)}>
+                            {m}{i === 3 ? ' (financial year Apr–Mar)' : i === 0 ? ' (calendar year)' : ''}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <p className="text-xs text-muted-foreground">
+                      Used for audit periods: with April, Q1 = Apr–Jun; with January, Q1 = Jan–Mar.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid gap-6 md:grid-cols-2">
+                  <div className="space-y-2">
                     <Label htmlFor="startDate">Start Date</Label>
                     <Input
                       id="startDate"
@@ -563,13 +722,19 @@ export function ProjectSettingsPage() {
                 <div>
                   <CardTitle>Project Packages</CardTitle>
                   <CardDescription>
-                    Manage construction packages (sites) for this project
+                    Packages (sites) of this project. Split a project into Sections — each a part of the job (a stretch, tower, block, hall, platform …) given to one contractor. The same package codes can repeat in every section.
                   </CardDescription>
                 </div>
-                <Button onClick={handleOpenCreatePackage}>
-                  <Plus className="h-4 w-4 mr-2" />
-                  Add Package
-                </Button>
+                <div className="flex gap-2">
+                  <Button variant="outline" onClick={() => { setEditingSection(null); setSectionForm(EMPTY_SECTION); setSectionError(null); setShowSectionDialog(true); }}>
+                    <Plus className="h-4 w-4 mr-2" />
+                    Manage Sections
+                  </Button>
+                  <Button onClick={handleOpenCreatePackage}>
+                    <Plus className="h-4 w-4 mr-2" />
+                    Add Package
+                  </Button>
+                </div>
               </div>
             </CardHeader>
             <CardContent>
@@ -600,17 +765,42 @@ export function ProjectSettingsPage() {
                       <TableHead>Name</TableHead>
                       <TableHead>Location</TableHead>
                       <TableHead>Contractor</TableHead>
+                      <TableHead>Standards</TableHead>
                       <TableHead>Status</TableHead>
                       <TableHead className="text-right">Actions</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {packagesData.map((pkg) => (
+                    {groupPackagesBySection(packagesData).groups.flatMap((g) => [
+                      ...(g.label ? [
+                        <TableRow key={`hdr-${g.key}`} className="bg-muted/50 hover:bg-muted/50">
+                          <TableCell colSpan={7} className="py-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                            {g.label}
+                          </TableCell>
+                        </TableRow>,
+                      ] : []),
+                      ...g.items.map((pkg) => (
                       <TableRow key={pkg.id}>
                         <TableCell className="font-medium">{pkg.code}</TableCell>
                         <TableCell>{pkg.name}</TableCell>
                         <TableCell>{pkg.location || '-'}</TableCell>
-                        <TableCell>{pkg.contractorName || '-'}</TableCell>
+                        <TableCell>
+                          {pkg.contractorDisplay || '-'}
+                          {pkg.contractorName && pkg.sectionContractor && pkg.contractorName.trim() !== pkg.sectionContractor.trim() && (
+                            <span className="ml-1 text-xs text-muted-foreground">(own)</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-xs">
+                          {pkg.effectiveChecklistTypes?.length
+                            ? pkg.effectiveChecklistTypes.map((c) => (pkg.frequencies?.[c] ? `${c} (${pkg.frequencies[c]})` : c)).join(', ')
+                            : <span className="text-muted-foreground">All</span>}
+                          {!pkg.effectiveChecklistTypes?.length && Object.keys(pkg.frequencies || {}).length > 0 && (
+                            <div className="text-muted-foreground">
+                              {Object.entries(pkg.frequencies || {}).map(([c, f]) => `${c} ${f}`).join(', ')}
+                            </div>
+                          )}
+                          {pkg.checklistTypes?.length ? <span className="ml-1 text-muted-foreground">(custom)</span> : null}
+                        </TableCell>
                         <TableCell>
                           <Badge
                             variant={pkg.status === 'Active' ? 'default' : 'secondary'}
@@ -624,13 +814,23 @@ export function ProjectSettingsPage() {
                           <Button
                             variant="ghost"
                             size="icon"
+                            title="Edit checklist (categories for this package)"
+                            onClick={() => { setChecklistError(null); setChecklistPackage(pkg); }}
+                          >
+                            <ListChecks className="h-4 w-4" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="Edit package details"
                             onClick={() => handleOpenEditPackage(pkg)}
                           >
                             <Edit className="h-4 w-4" />
                           </Button>
                         </TableCell>
                       </TableRow>
-                    ))}
+                    )),
+                    ])}
                   </TableBody>
                 </Table>
               )}
@@ -841,6 +1041,30 @@ export function ProjectSettingsPage() {
                 {packageError}
               </div>
             )}
+            {sections.length > 0 && (
+              <div className="space-y-2">
+                <Label>Section</Label>
+                <Select
+                  value={packageFormData.sectionId ? String(packageFormData.sectionId) : 'none'}
+                  onValueChange={(v) =>
+                    setPackageFormData((prev) => ({ ...prev, sectionId: v === 'none' ? null : parseInt(v) }))
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="No section" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">— No section —</SelectItem>
+                    {sections.map((s) => (
+                      <SelectItem key={s.id} value={String(s.id)}>{sectionLabel(s)}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  The package code only has to be unique inside its section (Package 1 can exist in every section).
+                </p>
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-2">
                 <Label>Package Code *</Label>
@@ -897,8 +1121,74 @@ export function ProjectSettingsPage() {
                 name="contractorName"
                 value={packageFormData.contractorName || ''}
                 onChange={handlePackageFormChange}
-                placeholder="e.g., L&T Construction"
+                placeholder={selectedPkgSection?.contractorName
+                  ? `Leave blank to use the section's contractor (${selectedPkgSection.contractorName})`
+                  : 'e.g., L&T Construction'}
               />
+            </div>
+            <div className="space-y-2">
+              <Label>Standards to audit</Label>
+              <div className="flex flex-wrap gap-4 text-sm">
+                <label className="flex items-center gap-2">
+                  <input type="radio" className="h-4 w-4" checked={!packageFormData.checklistTypes}
+                    onChange={() => setPackageFormData((prev) => ({ ...prev, checklistTypes: null }))} />
+                  {selectedPkgSection
+                    ? `Follow section (${selectedPkgSection.checklistTypes?.length ? selectedPkgSection.checklistTypes.join(', ') : 'all'})`
+                    : 'All standards'}
+                </label>
+                <label className="flex items-center gap-2">
+                  <input type="radio" className="h-4 w-4" checked={!!packageFormData.checklistTypes}
+                    onChange={() => setPackageFormData((prev) => ({
+                      ...prev,
+                      checklistTypes: prev.checklistTypes ?? (selectedPkgSection?.checklistTypes?.length ? [...selectedPkgSection.checklistTypes] : ['EHS']),
+                    }))} />
+                  Custom for this package
+                </label>
+              </div>
+              {packageFormData.checklistTypes && (
+                <div className="flex flex-wrap gap-3 rounded-md border p-2">
+                  {checklistTypes.map((t) => (
+                    <label key={t.code} className="flex items-center gap-2 text-sm">
+                      <input type="checkbox" className="h-4 w-4"
+                        checked={packageFormData.checklistTypes!.includes(t.code)}
+                        onChange={() => setPackageFormData((prev) => {
+                          const cur = new Set(prev.checklistTypes || []);
+                          if (cur.has(t.code)) cur.delete(t.code); else cur.add(t.code);
+                          return { ...prev, checklistTypes: Array.from(cur) };
+                        })} />
+                      {t.name}
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="space-y-2">
+              <Label>How often is it audited?</Label>
+              <div className="space-y-2 rounded-md border p-2">
+                {pkgStandards.map((t) => (
+                  <div key={t.code} className="flex items-center justify-between gap-3 text-sm">
+                    <span>{t.name}</span>
+                    <Select
+                      value={packageFormData.frequencies?.[t.code] || 'none'}
+                      onValueChange={(v) => setPackageFormData((prev) => {
+                        const next = { ...(prev.frequencies || {}) };
+                        if (v === 'none') delete next[t.code]; else next[t.code] = v;
+                        return { ...prev, frequencies: next };
+                      })}
+                    >
+                      <SelectTrigger className="h-8 w-40"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="none">Not repeated</SelectItem>
+                        {FREQUENCY_OPTIONS.map((f) => (<SelectItem key={f} value={f}>{f}</SelectItem>))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                ))}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Repeated audits stay on this ONE package — each audit is labelled with its period (e.g. Q2) and
+                gets its own follow-ups and close-out report. No need to create a new package per quarter.
+              </p>
             </div>
             <div className="space-y-2">
               <Label>Description</Label>
@@ -924,6 +1214,197 @@ export function ProjectSettingsPage() {
                 : editingPackage
                   ? 'Update'
                   : 'Create'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Section management dialog */}
+      <Dialog open={showSectionDialog} onOpenChange={setShowSectionDialog}>
+        <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Sections — {project.name}</DialogTitle>
+            <DialogDescription>
+              Split this project into sections — each a part of the job (a stretch, tower, block, hall, platform …) given to ONE contractor, with
+              the standards its contract requires. Packages are then added inside each section, and users
+              can be given a whole section in User Management.
+            </DialogDescription>
+          </DialogHeader>
+          {sectionError && (
+            <div className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{sectionError}</div>
+          )}
+          {/* Existing sections */}
+          <div className="space-y-2 max-h-56 overflow-y-auto">
+            {sections.length === 0 ? (
+              <p className="py-4 text-center text-sm text-muted-foreground">No sections yet.</p>
+            ) : (
+              sections.map((s) => (
+                <div key={s.id} className="flex items-center justify-between rounded border p-2">
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium">{sectionLabel(s)}</div>
+                    <div className="text-xs text-muted-foreground">
+                      {s.packageCount || 0} packages · Standards:{' '}
+                      {s.checklistTypes?.length ? s.checklistTypes.map(typeName).join(', ') : 'all'}
+                    </div>
+                  </div>
+                  <div className="flex gap-1">
+                    <Button variant="ghost" size="icon" title="Edit"
+                      onClick={() => {
+                        setEditingSection(s);
+                        setSectionForm({
+                          code: s.code, name: s.name,
+                          contractorName: s.contractorName || '',
+                          checklistTypes: s.checklistTypes || [],
+                        });
+                        setSectionError(null);
+                      }}>
+                      <Edit className="h-4 w-4" />
+                    </Button>
+                    <Button variant="ghost" size="icon" title="Delete" disabled={(s.packageCount || 0) > 0}
+                      onClick={() => { if (confirm(`Delete section "${s.name}"?`)) deleteSectionMutation.mutate(s.id); }}>
+                      <Trash2 className="h-4 w-4 text-destructive" />
+                    </Button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+          {/* Add / edit form */}
+          <div className="rounded-md border p-3 space-y-3">
+            <div className="text-sm font-medium">{editingSection ? `Edit "${editingSection.code}"` : 'Add a section'}</div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="space-y-1">
+                <Label>Code *</Label>
+                <Input value={sectionForm.code} onChange={(e) => setSectionForm((f) => ({ ...f, code: e.target.value }))} placeholder="e.g. S1" />
+              </div>
+              <div className="space-y-1 sm:col-span-2">
+                <Label>Name *</Label>
+                <Input value={sectionForm.name} onChange={(e) => setSectionForm((f) => ({ ...f, name: e.target.value }))} placeholder="e.g. Section 1" />
+              </div>
+              <div className="space-y-1 sm:col-span-3">
+                <Label>Contractor</Label>
+                <Input value={sectionForm.contractorName} onChange={(e) => setSectionForm((f) => ({ ...f, contractorName: e.target.value }))} placeholder="The contractor this section is given to" />
+              </div>
+            </div>
+            <div className="space-y-1">
+              <Label>Standards required</Label>
+              <div className="flex flex-wrap gap-3">
+                {checklistTypes.map((t) => (
+                  <label key={t.code} className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" className="h-4 w-4"
+                      checked={sectionForm.checklistTypes.includes(t.code)}
+                      onChange={() => setSectionForm((f) => ({
+                        ...f,
+                        checklistTypes: f.checklistTypes.includes(t.code)
+                          ? f.checklistTypes.filter((c) => c !== t.code)
+                          : [...f.checklistTypes, t.code],
+                      }))} />
+                    {t.name}
+                  </label>
+                ))}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Default for all packages in this section (a package can be changed on its own). None ticked = all standards allowed.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              {editingSection && (
+                <Button variant="ghost" size="sm" onClick={() => { setEditingSection(null); setSectionForm(EMPTY_SECTION); }}>Cancel edit</Button>
+              )}
+              <Button size="sm"
+                disabled={!sectionForm.code.trim() || !sectionForm.name.trim() || createSectionMutation.isPending || updateSectionMutation.isPending}
+                onClick={() => {
+                  if (editingSection) updateSectionMutation.mutate({ id: editingSection.id, data: sectionForm });
+                  else createSectionMutation.mutate(sectionForm);
+                }}>
+                {editingSection ? 'Save' : 'Add section'}
+              </Button>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setShowSectionDialog(false)}>Done</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Per-package preset checklist editor */}
+      <Dialog open={!!checklistPackage} onOpenChange={(open) => !open && setChecklistPackage(null)}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              Checklist — {checklistPackage?.code} {checklistPackage?.name}
+            </DialogTitle>
+            <DialogDescription>
+              Pick the categories that apply to this package. A Full audit on it will load exactly
+              these. Leave all unchecked to use every category (no preset).
+            </DialogDescription>
+          </DialogHeader>
+
+          {checklistError && (
+            <div className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
+              {checklistError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between text-sm">
+            <span className="text-muted-foreground">{checklistSelected.size} selected</span>
+            <div className="flex gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setChecklistSelected(new Set((allCategories || []).map((c) => c.id)))}
+              >
+                Select all
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => setChecklistSelected(new Set())}>
+                Clear
+              </Button>
+            </div>
+          </div>
+
+          <div className="max-h-80 space-y-1 overflow-y-auto rounded-md border p-2">
+            {(allCategories || []).map((cat) => {
+              const checked = checklistSelected.has(cat.id);
+              return (
+                <label
+                  key={cat.id}
+                  className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-sm hover:bg-muted"
+                >
+                  <span className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleChecklistCategory(cat.id)}
+                      className="h-4 w-4"
+                    />
+                    <span>
+                      {cat.code}. {cat.name}
+                    </span>
+                  </span>
+                  <span className="text-xs text-muted-foreground">({cat.itemCount ?? 0})</span>
+                </label>
+              );
+            })}
+            {(!allCategories || allCategories.length === 0) && (
+              <p className="px-2 py-1 text-sm text-muted-foreground">No categories loaded</p>
+            )}
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setChecklistPackage(null)}>
+              Cancel
+            </Button>
+            <Button
+              onClick={() =>
+                checklistPackage &&
+                saveChecklistMutation.mutate({
+                  packageId: checklistPackage.id,
+                  categoryIds: Array.from(checklistSelected),
+                })
+              }
+              disabled={saveChecklistMutation.isPending}
+            >
+              {saveChecklistMutation.isPending ? 'Saving...' : 'Save Checklist'}
             </Button>
           </DialogFooter>
         </DialogContent>

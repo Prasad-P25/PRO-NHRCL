@@ -7,7 +7,21 @@ import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { UpdateBanner } from '@/components/UpdateBanner'
 import { Toaster } from '@/components/ui/toaster'
 import { queryClient } from '@/lib/queryClient'
+import { reportClientError } from '@/lib/reportError'
 import './index.css'
+
+// Catch errors that happen OUTSIDE React's render tree (event handlers, async,
+// unhandled promise rejections) — the ErrorBoundary only sees render errors.
+window.addEventListener('error', (e) => {
+  reportClientError(e.message || 'Uncaught error', e.error?.stack)
+})
+window.addEventListener('unhandledrejection', (e) => {
+  const reason: any = e.reason
+  reportClientError(
+    reason?.message || 'Unhandled promise rejection',
+    reason?.stack || (typeof reason === 'string' ? reason : undefined)
+  )
+})
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

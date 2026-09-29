@@ -13,6 +13,14 @@ export interface AuthRequest extends Request {
     roleId: number;
     roleName: string;
     packageId?: number;
+    // Full authoritative package-scope set. Empty array = no restriction (full
+    // access to all packages in the user's project). 1+ = restricted to exactly
+    // these packages. Unions the legacy users.package_id with the many-to-many
+    // user_package_assignments rows. See migration 011.
+    packageIds?: number[];
+    // Sections the user is assigned to (migration 020); their packages are already
+    // folded into packageIds above.
+    sectionIds?: number[];
   };
   projectId?: number;
 }
@@ -63,6 +71,35 @@ export const authenticate = async (
     ) {
       throw new AppError('Token invalidated by password change', 401);
     }
+    // Build the package-scope set: the many-to-many assignments unioned with the
+    // legacy single package_id. Empty = full access (see AuthRequest.packageIds).
+    const pkgRows = await db.query(
+      `SELECT package_id FROM user_package_assignments WHERE user_id = $1`,
+      [user.id]
+    );
+    const packageIds: number[] = pkgRows.rows.map((r) => r.package_id);
+    if (user.package_id && !packageIds.includes(user.package_id)) {
+      packageIds.push(user.package_id);
+    }
+    // Section assignments (migration 020): every package currently in an assigned section,
+    // resolved live so packages added to the section later are covered automatically.
+    const secRows = await db.query(
+      `SELECT usa.section_id, p.id AS package_id
+       FROM user_section_assignments usa
+       LEFT JOIN packages p ON p.section_id = usa.section_id
+       WHERE usa.user_id = $1`,
+      [user.id]
+    );
+    const sectionIds: number[] = Array.from(new Set(secRows.rows.map((r) => r.section_id)));
+    for (const r of secRows.rows) {
+      if (r.package_id && !packageIds.includes(r.package_id)) packageIds.push(r.package_id);
+    }
+    // A section-scoped user whose sections are still empty must NOT fall through to the
+    // "empty set = full access" rule — lock them to a non-existent package instead.
+    if (sectionIds.length > 0 && packageIds.length === 0) {
+      packageIds.push(-1);
+    }
+
     req.user = {
       id: user.id,
       email: user.email,
@@ -70,6 +107,8 @@ export const authenticate = async (
       roleId: user.role_id,
       roleName: user.role_name,
       packageId: user.package_id,
+      packageIds,
+      sectionIds,
     };
 
     // Extract project ID from header or query param
@@ -128,6 +167,21 @@ export const authorize = (...roles: string[]) => {
       return next(new AppError('Not authorized to access this resource', 403));
     }
 
+    next();
+  };
+};
+
+/**
+ * Block specific roles from a router. Used to keep the external Client role (a contractor's
+ * login, scoped to its own section/packages) out of project-wide aggregate endpoints —
+ * dashboards, reports, KPI, maturity — since several contractors now share one project
+ * (sections, migration 020). The Client UI never calls these.
+ */
+export const denyRoles = (...roles: string[]) => {
+  return (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (req.user && roles.includes(req.user.roleName)) {
+      return next(new AppError('Not authorized to access this resource', 403));
+    }
     next();
   };
 };

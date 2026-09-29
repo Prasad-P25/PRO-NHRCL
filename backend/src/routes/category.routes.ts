@@ -10,6 +10,8 @@ router.use(authenticate);
 
 // Read routes
 router.get('/', categoryController.getAllCategories);
+// '/types' MUST precede '/:id' so it isn't captured as an id param.
+router.get('/types', categoryController.getChecklistTypes);
 router.get('/:id', categoryController.getCategoryById);
 router.get('/:id/items', categoryController.getCategoryItems);
 

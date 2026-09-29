@@ -31,15 +31,12 @@ if defined PGREADY (
     echo [%DATE% %TIME%] WARN postgres not ready after 60s, starting backend anyway >> "%LOG%"
 )
 
-REM --- Backend (skip if :5000 already listening) ---
-netstat -ano | findstr ":5000 " | findstr LISTENING >nul 2>&1
-if errorlevel 1 (
-    echo [%DATE% %TIME%] starting backend >> "%LOG%"
-    cd /d "%ROOT%\backend"
-    start "PROTECTHER Backend" /min cmd /c "node dist\index.js >> ""%ROOT%\logs\boot-backend.log"" 2>&1"
-) else (
-    echo [%DATE% %TIME%] backend already running on :5000, skipping >> "%LOG%"
-)
+REM --- Backend --- now runs as the "PROTECTHER-Backend" Windows service
+REM (Automatic start + auto-restart on crash; installed via setup-backend-service.ps1).
+REM boot-start.bat NO LONGER launches the backend, to avoid a double-bind on :5000.
+REM To revert to the old way: node service\uninstall-backend-service.js, then re-add a
+REM `start ... node dist\index.js` block here.
+echo [%DATE% %TIME%] backend handled by PROTECTHER-Backend service (not started here) >> "%LOG%"
 
 REM --- Frontend (skip if :3000 already listening) ---
 netstat -ano | findstr ":3000 " | findstr LISTENING >nul 2>&1

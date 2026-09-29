@@ -13,6 +13,7 @@ import packageRoutes from './routes/package.routes';
 import categoryRoutes from './routes/category.routes';
 import auditRoutes from './routes/audit.routes';
 import capaRoutes from './routes/capa.routes';
+import followupRoutes from './routes/followup.routes';
 import kpiRoutes from './routes/kpi.routes';
 import dashboardRoutes from './routes/dashboard.routes';
 import reportRoutes from './routes/report.routes';
@@ -20,13 +21,22 @@ import maturityRoutes from './routes/maturity.routes';
 import roleRoutes from './routes/role.routes';
 import notificationRoutes from './routes/notification.routes';
 import scheduledReportRoutes from './routes/scheduled-report.routes';
+import activityRoutes from './routes/activity.routes';
+import errorRoutes from './routes/error.routes';
+import programmeRoutes from './routes/programme.routes';
+import analyticsRoutes from './routes/analytics.routes';
+import sectionRoutes from './routes/section.routes';
 import { db } from './database/connection';
 import { logger } from './utils/logger';
 import { startCapaReminderJob } from './jobs/capaReminder';
 import { startReportSchedulerJob } from './jobs/reportScheduler';
 import { getJwtSecret } from './config/jwt';
 
-dotenv.config();
+// Load backend/.env by ABSOLUTE path so it works regardless of the process's
+// working directory — important when the app runs as a Windows service (whose
+// cwd is not the backend folder). Compiled file lives at backend/dist/index.js,
+// so ../.env resolves to backend/.env.
+dotenv.config({ path: require('path').join(__dirname, '..', '.env') });
 
 process.on('unhandledRejection', (reason) => {
   logger.error('Unhandled promise rejection:', reason);
@@ -91,6 +101,7 @@ app.use('/api/v1/packages', packageRoutes);
 app.use('/api/v1/audit-categories', categoryRoutes);
 app.use('/api/v1/audits', auditRoutes);
 app.use('/api/v1/capa', capaRoutes);
+app.use('/api/v1/followups', followupRoutes);
 app.use('/api/v1/kpi', kpiRoutes);
 app.use('/api/v1/dashboard', dashboardRoutes);
 app.use('/api/v1/reports', reportRoutes);
@@ -98,6 +109,11 @@ app.use('/api/v1/maturity', maturityRoutes);
 app.use('/api/v1/roles', roleRoutes);
 app.use('/api/v1/notifications', notificationRoutes);
 app.use('/api/v1/scheduled-reports', scheduledReportRoutes);
+app.use('/api/v1/activity', activityRoutes);
+app.use('/api/v1/errors', errorRoutes);
+app.use('/api/v1/audit-programmes', programmeRoutes);
+app.use('/api/v1/audit-analytics', analyticsRoutes);
+app.use('/api/v1/sections', sectionRoutes);
 
 // Error handling
 app.use(errorHandler);

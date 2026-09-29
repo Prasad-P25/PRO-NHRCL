@@ -1,12 +1,13 @@
 import { Router } from 'express';
 import { body } from 'express-validator';
 import { KPIController } from '../controllers/kpi.controller';
-import { authenticate, authorize } from '../middleware/auth';
+import { authenticate, authorize, denyRoles } from '../middleware/auth';
 
 const router = Router();
 const kpiController = new KPIController();
 
 router.use(authenticate);
+router.use(denyRoles('Client')); // contractor logins: no project-wide aggregates
 
 router.get('/indicators', kpiController.getIndicators);
 

@@ -50,7 +50,12 @@ async function maybeRefreshToken(token: string): Promise<string | null> {
 
   if (!refreshPromise) {
     refreshPromise = api
-      .post('/auth/refresh', null, { skipAuthRefresh: true, skipErrorToast: true } as InternalAxiosRequestConfig & ExtraConfig)
+      // Send NO body (undefined, not null): axios serializes an explicit `null`
+      // to the literal text "null" with Content-Type: application/json, which
+      // express.json()'s strict mode rejects ("null" is not valid JSON) → a
+      // spurious 500. The endpoint reads the refresh token from the cookie, not
+      // the body, so we don't need to send anything.
+      .post('/auth/refresh', undefined, { skipAuthRefresh: true, skipErrorToast: true } as InternalAxiosRequestConfig & ExtraConfig)
       .then((res) => {
         const newToken = res.data?.data?.token as string | undefined;
         if (newToken) {
@@ -83,10 +88,17 @@ api.interceptors.request.use(
       config.headers.Authorization = `Bearer ${token}`;
     }
 
-    // Add project ID header if a project is selected
-    const currentProject = useAppStore.getState().currentProject;
-    if (currentProject?.id) {
-      config.headers['X-Project-Id'] = currentProject.id.toString();
+    // Add the globally-selected project id — but NEVER override an explicit
+    // per-request X-Project-Id. Pages that operate on a specific project by URL
+    // (e.g. Project Settings: list/create packages, manage users) set the header
+    // themselves; clobbering it here made those pages read/write the wrong
+    // project (the one in the top dropdown), e.g. creating a package under the
+    // wrong project or showing another project's packages.
+    if (config.headers['X-Project-Id'] == null) {
+      const currentProject = useAppStore.getState().currentProject;
+      if (currentProject?.id) {
+        config.headers['X-Project-Id'] = currentProject.id.toString();
+      }
     }
 
     return config;

@@ -43,6 +43,8 @@ import {
 
 import settingsService, { type UserWithRole, type CreateUserData, type UpdateUserData } from '@/services/settings.service';
 import type { Package } from '@/types';
+import { groupPackagesBySection } from '@/lib/sectionGroups';
+import { sectionService, sectionLabel } from '@/services/section.service';
 
 export function UserManagementPage() {
   const queryClient = useQueryClient();
@@ -82,6 +84,14 @@ export function UserManagementPage() {
     queryKey: ['packages'],
     queryFn: () => settingsService.getPackages(),
   });
+
+  // Sections of the current project — assigning a whole section grants all its packages,
+  // including ones added later (migration 020).
+  const { data: sectionsData } = useQuery({
+    queryKey: ['sections'],
+    queryFn: () => sectionService.getSections(),
+  });
+  const sections = sectionsData?.data || [];
 
   // Only surface the roles actually used in this deployment. The others
   // (PMC Head, Package Manager, Contractor, Viewer) still exist in the DB but
@@ -156,10 +166,39 @@ export function UserManagementPage() {
     setFormData({
       name: user.name,
       roleId: user.role.id,
-      packageId: user.package?.id ?? undefined,
+      packageIds:
+        user.packageIds && user.packageIds.length
+          ? user.packageIds
+          : user.package
+            ? [user.package.id]
+            : [],
+      sectionIds: user.sectionIds || [],
       phone: user.phone ?? undefined,
     });
     setShowDialog(true);
+  };
+
+  const selectedPackageIds = formData.packageIds || [];
+  const selectedSectionIds = formData.sectionIds || [];
+  const toggleSection = (id: number) => {
+    const set = new Set(selectedSectionIds);
+    if (set.has(id)) set.delete(id);
+    else set.add(id);
+    setFormData({ ...formData, sectionIds: Array.from(set) });
+  };
+  const togglePackage = (id: number) => {
+    const set = new Set(selectedPackageIds);
+    if (set.has(id)) set.delete(id);
+    else set.add(id);
+    setFormData({ ...formData, packageIds: Array.from(set) });
+  };
+  // Select/deselect every package in a section at once.
+  const toggleSectionAll = (ids: number[]) => {
+    const set = new Set(selectedPackageIds);
+    const allSelected = ids.every((id) => set.has(id));
+    if (allSelected) ids.forEach((id) => set.delete(id));
+    else ids.forEach((id) => set.add(id));
+    setFormData({ ...formData, packageIds: Array.from(set) });
   };
 
   const handleSubmit = () => {
@@ -169,7 +208,8 @@ export function UserManagementPage() {
         data: {
           name: formData.name,
           roleId: formData.roleId,
-          packageId: formData.packageId || null,
+          packageIds: formData.packageIds || [],
+          sectionIds: formData.sectionIds || [],
           phone: formData.phone,
         },
       });
@@ -326,7 +366,14 @@ export function UserManagementPage() {
                       <TableCell>
                         <Badge variant="outline">{user.role.name}</Badge>
                       </TableCell>
-                      <TableCell>{user.package?.code || '-'}</TableCell>
+                      <TableCell>
+                        {[
+                          ...(user.sections || []).map((s) => `Section ${s.code}${s.contractorName ? ` (${s.contractorName})` : ''}`),
+                          ...(user.packages && user.packages.length
+                            ? user.packages.map((p) => p.code)
+                            : user.package?.code ? [user.package.code] : []),
+                        ].join(', ') || '-'}
+                      </TableCell>
                       <TableCell>
                         <Badge variant={user.isActive ? 'default' : 'secondary'}>
                           {user.isActive ? 'Active' : 'Inactive'}
@@ -467,26 +514,69 @@ export function UserManagementPage() {
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-2">
-              <Label>Package</Label>
-              <Select
-                value={formData.packageId?.toString() || 'none'}
-                onValueChange={(v) =>
-                  setFormData({ ...formData, packageId: v === 'none' ? undefined : parseInt(v) })
-                }
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Select package (optional)" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">No Package</SelectItem>
-                  {packagesData?.data?.map((pkg: Package) => (
-                    <SelectItem key={pkg.id} value={pkg.id.toString()}>
-                      {pkg.code} - {pkg.name}
-                    </SelectItem>
+            {sections.length > 0 && (
+              <div className="space-y-2">
+                <Label>Sections</Label>
+                <p className="text-xs text-muted-foreground">
+                  Tick a section to give access to ALL its packages — including packages added later.
+                  Use this for a contractor&apos;s Client login or a section auditor.
+                </p>
+                <div className="max-h-40 space-y-1 overflow-y-auto rounded-md border p-2">
+                  {sections.map((s) => (
+                    <label key={s.id} className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-muted">
+                      <input type="checkbox" checked={selectedSectionIds.includes(s.id)} onChange={() => toggleSection(s.id)} className="h-4 w-4" />
+                      <span>{sectionLabel(s)}</span>
+                      <span className="ml-auto text-xs text-muted-foreground">{s.packageCount ?? 0} pkg</span>
+                    </label>
                   ))}
-                </SelectContent>
-              </Select>
+                </div>
+              </div>
+            )}
+            <div className="space-y-2">
+              <Label>{sections.length > 0 ? 'Individual Packages' : 'Packages'}</Label>
+              <p className="text-xs text-muted-foreground">
+                Leave everything unchecked for full access to every package in the project. Check one or
+                more to lock this user to just those.
+              </p>
+              <div className="max-h-48 space-y-1 overflow-y-auto rounded-md border p-2">
+                {groupPackagesBySection((packagesData?.data as Package[]) || []).groups.map((g) => {
+                  const ids = g.items.map((p) => p.id);
+                  const allChecked = ids.length > 0 && ids.every((id) => selectedPackageIds.includes(id));
+                  return (
+                    <div key={g.key} className="mb-1">
+                      {g.label && (
+                        <div className="flex items-center justify-between px-2 py-1">
+                          <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">{g.label}</span>
+                          <button type="button" className="text-xs text-primary hover:underline" onClick={() => toggleSectionAll(ids)}>
+                            {allChecked ? 'clear' : 'select all'}
+                          </button>
+                        </div>
+                      )}
+                      {g.items.map((pkg) => {
+                        // Covered by a ticked section → shown checked + locked.
+                        const viaSection = pkg.sectionId != null && selectedSectionIds.includes(pkg.sectionId);
+                        return (
+                          <label key={pkg.id} className={`flex items-center gap-2 rounded px-2 py-1.5 text-sm ${viaSection ? 'opacity-60' : 'cursor-pointer hover:bg-muted'}`}>
+                            <input type="checkbox" checked={viaSection || selectedPackageIds.includes(pkg.id)} disabled={viaSection} onChange={() => togglePackage(pkg.id)} className="h-4 w-4" />
+                            <span>{pkg.code} - {pkg.name}</span>
+                            {viaSection && <span className="ml-auto text-xs text-muted-foreground">via section</span>}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+                {(!packagesData?.data || packagesData.data.length === 0) && (
+                  <p className="px-2 py-1 text-sm text-muted-foreground">No packages</p>
+                )}
+              </div>
+              {(selectedPackageIds.length > 0 || selectedSectionIds.length > 0) && (
+                <p className="text-xs text-muted-foreground">
+                  {selectedSectionIds.length > 0 && `${selectedSectionIds.length} section(s)`}
+                  {selectedSectionIds.length > 0 && selectedPackageIds.length > 0 && ' + '}
+                  {selectedPackageIds.length > 0 && `${selectedPackageIds.length} package(s)`} selected — locked to these.
+                </p>
+              )}
             </div>
             <div className="space-y-2">
               <Label>Phone</Label>

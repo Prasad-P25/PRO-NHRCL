@@ -62,6 +62,10 @@ export interface Correction {
   auditNumber: string;
   packageCode: string;
   packageName: string;
+  sectionCode?: string | null;
+  sectionName?: string | null;
+  auditId?: number;
+  periodLabel?: string | null;
   auditPoint: string;
   standardReference?: string;
   findingDescription: string;

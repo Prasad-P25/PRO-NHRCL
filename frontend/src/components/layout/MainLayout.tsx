@@ -1,5 +1,6 @@
-import { useEffect } from 'react';
+import { useEffect, Suspense } from 'react';
 import { Outlet, Navigate } from 'react-router-dom';
+import { Loader2 } from 'lucide-react';
 import { Header } from './Header';
 import { Sidebar } from './Sidebar';
 import { useAuthStore } from '@/store/authStore';
@@ -45,7 +46,17 @@ export function MainLayout() {
         )}
       >
         <div className="container mx-auto p-4 sm:p-6">
-          <Outlet />
+          {/* Page code is code-split (React.lazy); show a spinner in the content
+              area only — the header/sidebar stay put — while a chunk loads. */}
+          <Suspense
+            fallback={
+              <div className="flex justify-center py-16">
+                <Loader2 className="h-8 w-8 animate-spin text-primary" />
+              </div>
+            }
+          >
+            <Outlet />
+          </Suspense>
         </div>
       </main>
     </div>

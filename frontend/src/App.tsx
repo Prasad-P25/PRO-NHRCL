@@ -1,25 +1,67 @@
+import { lazy } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import { MainLayout } from '@/components/layout/MainLayout';
-import { LoginPage } from '@/pages/Login';
-import { ResetPasswordPage } from '@/pages/ResetPassword';
-import { DashboardPage } from '@/pages/Dashboard';
-import { AuditListPage } from '@/pages/AuditList';
-import { NewAuditPage } from '@/pages/NewAudit';
-import { AuditExecutionPage } from '@/pages/AuditExecution';
-import { CAPAListPage } from '@/pages/CAPAList';
-import { ClientCorrectionsPage } from '@/pages/ClientCorrections';
-import { RectificationReviewPage } from '@/pages/RectificationReview';
-import { ReportsPage } from '@/pages/Reports';
-import { UserManagementPage } from '@/pages/UserManagement';
-import { RoleManagementPage } from '@/pages/RoleManagement';
-import { ChecklistManagementPage } from '@/pages/ChecklistManagement';
-import { ProfilePage } from '@/pages/Profile';
-import { ProjectListPage } from '@/pages/ProjectList';
-import { ProjectCreatePage } from '@/pages/ProjectCreate';
-import { ProjectSettingsPage } from '@/pages/ProjectSettings';
-import { CAPAAnalyticsPage } from '@/pages/CAPAAnalytics';
 import { RoleGuard } from '@/components/layout/RoleGuard';
 import { useAuthStore } from '@/store/authStore';
+
+// Login/ResetPassword stay eager — they're the logged-out entry points, so we want
+// them in the initial bundle for the fastest first paint. Everything else is
+// code-split (React.lazy): each page ships as its own chunk, loaded on demand, so
+// a phone only downloads the screen it's opening. Suspense boundary is in MainLayout.
+import { LoginPage } from '@/pages/Login';
+import { ResetPasswordPage } from '@/pages/ResetPassword';
+
+// After a deploy, the hashed chunk filenames change and the old ones are purged
+// from the server. A user whose tab is still on the PRE-deploy bundle will fail to
+// lazy-load a route chunk ("Failed to fetch dynamically imported module") the first
+// time they navigate to a not-yet-loaded page. We recover automatically: on a failed
+// import, force ONE hard reload to pull the new index.html + chunks. A sessionStorage
+// guard prevents an infinite reload loop if a chunk is genuinely missing (e.g. offline)
+// — it's cleared on any successful chunk load, so it only ever costs one reload.
+const CHUNK_RELOAD_FLAG = 'chunkReloaded';
+const lazyPage = <T extends Record<string, any>>(
+  loader: () => Promise<T>,
+  name: keyof T
+) =>
+  lazy(async () => {
+    try {
+      const m = await loader();
+      sessionStorage.removeItem(CHUNK_RELOAD_FLAG);
+      return { default: m[name] };
+    } catch (err) {
+      if (!sessionStorage.getItem(CHUNK_RELOAD_FLAG)) {
+        sessionStorage.setItem(CHUNK_RELOAD_FLAG, '1');
+        window.location.reload();
+        // Keep Suspense in its loading state (spinner) until the reload happens,
+        // so the user never sees an error flash.
+        return await new Promise<{ default: T[keyof T] }>(() => {});
+      }
+      throw err;
+    }
+  });
+
+const DashboardPage = lazyPage(() => import('@/pages/Dashboard'), 'DashboardPage');
+const AuditListPage = lazyPage(() => import('@/pages/AuditList'), 'AuditListPage');
+const NewAuditPage = lazyPage(() => import('@/pages/NewAudit'), 'NewAuditPage');
+const AuditExecutionPage = lazyPage(() => import('@/pages/AuditExecution'), 'AuditExecutionPage');
+const CAPAListPage = lazyPage(() => import('@/pages/CAPAList'), 'CAPAListPage');
+const ClientCorrectionsPage = lazyPage(() => import('@/pages/ClientCorrections'), 'ClientCorrectionsPage');
+const RectificationReviewPage = lazyPage(() => import('@/pages/RectificationReview'), 'RectificationReviewPage');
+const FollowupsPage = lazyPage(() => import('@/pages/Followups'), 'FollowupsPage');
+const FollowupRoundPage = lazyPage(() => import('@/pages/FollowupRound'), 'FollowupRoundPage');
+const ReportsPage = lazyPage(() => import('@/pages/Reports'), 'ReportsPage');
+const UserManagementPage = lazyPage(() => import('@/pages/UserManagement'), 'UserManagementPage');
+const RoleManagementPage = lazyPage(() => import('@/pages/RoleManagement'), 'RoleManagementPage');
+const ChecklistManagementPage = lazyPage(() => import('@/pages/ChecklistManagement'), 'ChecklistManagementPage');
+const ActivityLogPage = lazyPage(() => import('@/pages/ActivityLog'), 'ActivityLogPage');
+const AuditProgrammePage = lazyPage(() => import('@/pages/AuditProgramme'), 'AuditProgrammePage');
+const QualityAnalyticsPage = lazyPage(() => import('@/pages/QualityAnalytics'), 'QualityAnalyticsPage');
+const ErrorLogPage = lazyPage(() => import('@/pages/ErrorLog'), 'ErrorLogPage');
+const ProfilePage = lazyPage(() => import('@/pages/Profile'), 'ProfilePage');
+const ProjectListPage = lazyPage(() => import('@/pages/ProjectList'), 'ProjectListPage');
+const ProjectCreatePage = lazyPage(() => import('@/pages/ProjectCreate'), 'ProjectCreatePage');
+const ProjectSettingsPage = lazyPage(() => import('@/pages/ProjectSettings'), 'ProjectSettingsPage');
+const CAPAAnalyticsPage = lazyPage(() => import('@/pages/CAPAAnalytics'), 'CAPAAnalyticsPage');
 
 // Home ("/") depends on role: Clients get their fix list, everyone else the dashboard.
 function HomeRoute() {
@@ -65,6 +107,23 @@ function App() {
             </RoleGuard>
           }
         />
+        {/* Follow-up audits (Phase 2) */}
+        <Route
+          path="/followups"
+          element={
+            <RoleGuard roles={['Super Admin', 'PMC Head', 'Package Manager', 'Auditor']}>
+              <FollowupsPage />
+            </RoleGuard>
+          }
+        />
+        <Route
+          path="/followups/round/:roundId"
+          element={
+            <RoleGuard roles={['Super Admin', 'PMC Head', 'Package Manager', 'Auditor']}>
+              <FollowupRoundPage />
+            </RoleGuard>
+          }
+        />
 
         {/* Audit routes */}
         <Route path="/audits" element={<AuditListPage />} />
@@ -84,6 +143,17 @@ function App() {
         {/* Reports */}
         <Route path="/reports" element={<ReportsPage />} />
 
+        {/* Audit programme / annual schedule (Super Admin + PMC Head) */}
+        <Route
+          path="/programme"
+          element={<RoleGuard roles={['Super Admin', 'PMC Head']}><AuditProgrammePage /></RoleGuard>}
+        />
+        {/* Audit analytics dashboard (Super Admin + PMC Head) */}
+        <Route
+          path="/analytics"
+          element={<RoleGuard roles={['Super Admin', 'PMC Head']}><QualityAnalyticsPage /></RoleGuard>}
+        />
+
         {/* Projects (Super Admin only) */}
         <Route path="/projects" element={<RoleGuard roles={['Super Admin']}><ProjectListPage /></RoleGuard>} />
         <Route path="/projects/new" element={<RoleGuard roles={['Super Admin']}><ProjectCreatePage /></RoleGuard>} />
@@ -93,6 +163,8 @@ function App() {
         <Route path="/settings/users" element={<RoleGuard roles={['Super Admin']}><UserManagementPage /></RoleGuard>} />
         <Route path="/settings/roles" element={<RoleGuard roles={['Super Admin']}><RoleManagementPage /></RoleGuard>} />
         <Route path="/settings/checklist" element={<RoleGuard roles={['Super Admin']}><ChecklistManagementPage /></RoleGuard>} />
+        <Route path="/settings/activity" element={<RoleGuard roles={['Super Admin']}><ActivityLogPage /></RoleGuard>} />
+        <Route path="/settings/errors" element={<RoleGuard roles={['Super Admin']}><ErrorLogPage /></RoleGuard>} />
 
         {/* Profile */}
         <Route path="/profile" element={<ProfilePage />} />

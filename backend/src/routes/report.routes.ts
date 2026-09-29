@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { ReportController } from '../controllers/report.controller';
-import { authenticate } from '../middleware/auth';
+import { authenticate, denyRoles } from '../middleware/auth';
 
 const router = Router();
 const reportController = new ReportController();
 
 router.use(authenticate);
+router.use(denyRoles('Client')); // contractor logins: no project-wide aggregates
 
 router.get('/compliance-summary', reportController.getComplianceSummary);
 

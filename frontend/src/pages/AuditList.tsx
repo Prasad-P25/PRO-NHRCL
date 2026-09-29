@@ -236,10 +236,16 @@ export function AuditListPage() {
                       >
                         {audit.auditNumber}
                       </Link>
+                      {audit.checklistType && audit.checklistType !== 'EHS' && (
+                        <span className="ml-2 rounded bg-sky-600/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                          {audit.checklistType}
+                        </span>
+                      )}
                     </TableCell>
                     <TableCell>
                       <div>
-                        <div className="font-medium">{audit.package?.code}</div>
+                        <div className="font-medium">{audit.package?.sectionCode ? `${audit.package.sectionCode} / ` : ''}{audit.package?.code}</div>
+                        {audit.periodLabel && <div className="text-xs font-medium text-sky-700 dark:text-sky-300">{audit.periodLabel}</div>}
                         <div className="text-sm text-muted-foreground">
                           {audit.package?.name}
                         </div>
