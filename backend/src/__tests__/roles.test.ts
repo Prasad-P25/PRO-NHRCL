@@ -2,6 +2,14 @@ import request from 'supertest';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 
+// Stub the package-scope lookup the auth middleware runs on every request, so the
+// mocked db.query queue below only holds each test's own queries.
+jest.mock('../middleware/packageScope', () => ({
+  loadPackageScope: jest.fn(async (_userId: number, pkgId: number | null) => ({
+    packageIds: pkgId ? [pkgId] : [],
+    sectionIds: [],
+  })),
+}));
 // Mock database
 jest.mock('../database/connection', () => ({
   db: {

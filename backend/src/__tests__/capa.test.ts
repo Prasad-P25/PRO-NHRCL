@@ -2,6 +2,14 @@ import request from 'supertest';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 
+// Stub the package-scope lookup the auth middleware runs on every request, so the
+// mocked db.query queue below only holds each test's own queries.
+jest.mock('../middleware/packageScope', () => ({
+  loadPackageScope: jest.fn(async (_userId: number, pkgId: number | null) => ({
+    packageIds: pkgId ? [pkgId] : [],
+    sectionIds: [],
+  })),
+}));
 // Mock database
 jest.mock('../database/connection', () => ({
   db: { query: jest.fn() },
@@ -206,7 +214,8 @@ describe('CAPA API', () => {
 
       mockDb.query.mockResolvedValueOnce({ rows: [mockPackageManager] } as any);
       mockDb.query.mockResolvedValueOnce({ rows: [] } as any);
-      mockDb.query.mockResolvedValueOnce({ rows: [sampleCAPA] } as any);
+      // assertCAPAAccess: the CAPA is in the manager's own package (1), so access is allowed
+      mockDb.query.mockResolvedValueOnce({ rows: [{ ...sampleCAPA, package_id: 1 }] } as any);
       mockDb.query.mockResolvedValueOnce({ rows: [] } as any);
 
       const res = await request(app)

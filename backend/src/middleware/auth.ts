@@ -4,6 +4,7 @@ import { AppError } from './errorHandler';
 import { db } from '../database/connection';
 import { tokenBlacklist } from '../utils/tokenBlacklist';
 import { getJwtSecret } from '../config/jwt';
+import { loadPackageScope } from './packageScope';
 
 export interface AuthRequest extends Request {
   user?: {
@@ -71,34 +72,9 @@ export const authenticate = async (
     ) {
       throw new AppError('Token invalidated by password change', 401);
     }
-    // Build the package-scope set: the many-to-many assignments unioned with the
-    // legacy single package_id. Empty = full access (see AuthRequest.packageIds).
-    const pkgRows = await db.query(
-      `SELECT package_id FROM user_package_assignments WHERE user_id = $1`,
-      [user.id]
-    );
-    const packageIds: number[] = pkgRows.rows.map((r) => r.package_id);
-    if (user.package_id && !packageIds.includes(user.package_id)) {
-      packageIds.push(user.package_id);
-    }
-    // Section assignments (migration 020): every package currently in an assigned section,
-    // resolved live so packages added to the section later are covered automatically.
-    const secRows = await db.query(
-      `SELECT usa.section_id, p.id AS package_id
-       FROM user_section_assignments usa
-       LEFT JOIN packages p ON p.section_id = usa.section_id
-       WHERE usa.user_id = $1`,
-      [user.id]
-    );
-    const sectionIds: number[] = Array.from(new Set(secRows.rows.map((r) => r.section_id)));
-    for (const r of secRows.rows) {
-      if (r.package_id && !packageIds.includes(r.package_id)) packageIds.push(r.package_id);
-    }
-    // A section-scoped user whose sections are still empty must NOT fall through to the
-    // "empty set = full access" rule — lock them to a non-existent package instead.
-    if (sectionIds.length > 0 && packageIds.length === 0) {
-      packageIds.push(-1);
-    }
+    // Package scope: package + section assignments + legacy package_id.
+    // Empty = full access (see AuthRequest.packageIds).
+    const { packageIds, sectionIds } = await loadPackageScope(user.id, user.package_id);
 
     req.user = {
       id: user.id,

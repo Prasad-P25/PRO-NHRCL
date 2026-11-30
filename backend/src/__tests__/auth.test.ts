@@ -4,6 +4,14 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 
 // Mock the database before importing app
+// Stub the package-scope lookup the auth middleware runs on every request, so the
+// mocked db.query queue below only holds each test's own queries.
+jest.mock('../middleware/packageScope', () => ({
+  loadPackageScope: jest.fn(async (_userId: number, pkgId: number | null) => ({
+    packageIds: pkgId ? [pkgId] : [],
+    sectionIds: [],
+  })),
+}));
 jest.mock('../database/connection', () => ({
   db: {
     query: jest.fn(),

@@ -22,6 +22,9 @@ const PKG_ORDER = `ORDER BY section_order NULLS LAST, section_code NULLS LAST, c
 
 const nonEmpty = (a: any): string[] | null => (Array.isArray(a) && a.length > 0 ? a : null);
 
+/** Trim and collapse inner whitespace; '' for null/undefined. */
+const cleanText = (v: unknown): string => String(v ?? '').trim().replace(/\s+/g, ' ');
+
 export const mapPackage = (pkg: any) => {
   const own = nonEmpty(pkg.checklist_types);
   const fromSection = nonEmpty(pkg.section_checklist_types);
@@ -298,7 +301,12 @@ export class PackageController {
         return res.status(400).json({ success: false, errors: errors.array() });
       }
 
-      const { code, name, location, description, contractorName, projectId, sectionId, checklistTypes } = req.body;
+      const { location, description, contractorName, projectId, sectionId, checklistTypes } = req.body;
+      // Trim + collapse spaces: a stray trailing space used to create a near-duplicate
+      // package ("External Audit" vs "External Audit ").
+      const code = cleanText(req.body.code);
+      const name = cleanText(req.body.name);
+      if (!code || !name) throw new AppError('Package code and name are required', 400);
 
       // Use projectId from body or from request context
       const targetProjectId = projectId || req.projectId;
@@ -311,6 +319,19 @@ export class PackageController {
       }
 
       await this.assertSectionInProject(sectionId, targetProjectId);
+
+      // Same code in the same section (or same project, unsectioned), ignoring case → refuse.
+      const dup = await db.query(
+        `SELECT 1 FROM packages
+         WHERE project_id = $1 AND section_id IS NOT DISTINCT FROM $2 AND lower(btrim(code)) = lower($3)
+           AND status <> 'Deleted' LIMIT 1`,
+        [targetProjectId, sectionId || null, code]
+      );
+      if (dup.rows.length > 0) {
+        throw new AppError(sectionId
+          ? 'Package code already exists in this section'
+          : 'Package code already exists in this project', 409);
+      }
       const types = await normalizeChecklistTypes(db, checklistTypes);
 
       const result = await db.query(
@@ -415,7 +436,8 @@ export class PackageController {
   updatePackage = async (req: AuthRequest, res: Response, next: NextFunction) => {
     try {
       const { id } = req.params;
-      const { name, location, description, status, sectionId } = req.body;
+      const { location, description, status, sectionId } = req.body;
+      const name = req.body.name !== undefined ? cleanText(req.body.name) || null : undefined;
 
       const existing = await db.query('SELECT project_id FROM packages WHERE id = $1', [id]);
       if (existing.rows.length === 0) throw new AppError('Package not found', 404);

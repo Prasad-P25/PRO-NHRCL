@@ -2,6 +2,14 @@ import request from 'supertest';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 
+// Stub the package-scope lookup the auth middleware runs on every request, so the
+// mocked db.query queue below only holds each test's own queries.
+jest.mock('../middleware/packageScope', () => ({
+  loadPackageScope: jest.fn(async (_userId: number, pkgId: number | null) => ({
+    packageIds: pkgId ? [pkgId] : [],
+    sectionIds: [],
+  })),
+}));
 // Mock database
 jest.mock('../database/connection', () => ({
   db: {
@@ -204,6 +212,9 @@ describe('Audit API', () => {
       mockDb.query.mockResolvedValueOnce({
         rows: [{ id: 1, name: 'Statutory Compliance' }],
       } as any);
+      // Custom (auditor-added) checkpoints + removed sub-sections
+      mockDb.query.mockResolvedValueOnce({ rows: [] } as any);
+      mockDb.query.mockResolvedValueOnce({ rows: [] } as any);
 
       const res = await request(app)
         .get('/api/v1/audits/1')

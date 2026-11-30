@@ -1275,6 +1275,23 @@ export class AuditController {
           const oldData = existingResponse.rows[0] || null;
           const isUpdate = !!oldData;
 
+          // Auto-save resends the whole batch every few seconds. If nothing about this
+          // response actually changed, skip the write AND the history row — previously
+          // every save logged a no-op history row (~117 rows per checkpoint on prod).
+          if (isUpdate) {
+            const same = (a: any, b: any) => (a ?? null) === (b ?? null);
+            const unchanged =
+              same(oldData.status, response.status) &&
+              same(oldData.observation, response.observation || null) &&
+              same(oldData.risk_rating, response.riskRating || null) &&
+              Boolean(oldData.capa_required) === Boolean(response.capaRequired) &&
+              same(oldData.remarks, response.remarks || null);
+            if (unchanged) {
+              saved++;
+              continue;
+            }
+          }
+
           // Insert or update response
           const result = await client.query(
             `INSERT INTO audit_responses (audit_id, audit_item_id, status, observation, risk_rating, capa_required, remarks, updated_by)
