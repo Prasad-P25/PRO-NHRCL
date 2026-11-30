@@ -271,6 +271,18 @@ CREATE INDEX IF NOT EXISTS idx_audit_comments_audit_id ON audit_comments(audit_i
 CREATE INDEX IF NOT EXISTS idx_audit_attachments_audit_id ON audit_attachments(audit_id);
 
 -- Audit Response History (change tracking)
+-- Time spent per auditor per audit (migration 022): saves <30 min apart = one session
+CREATE TABLE IF NOT EXISTS audit_work_sessions (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    audit_id INTEGER NOT NULL REFERENCES audits(id) ON DELETE CASCADE,
+    started_at TIMESTAMP NOT NULL,
+    ended_at TIMESTAMP NOT NULL,
+    saves INTEGER NOT NULL DEFAULT 1,
+    ip_address VARCHAR(64),
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS audit_response_history (
     id SERIAL PRIMARY KEY,
     response_id INTEGER REFERENCES audit_responses(id) ON DELETE CASCADE,

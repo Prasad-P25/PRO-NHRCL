@@ -9,5 +9,6 @@ const activityController = new ActivityController();
 router.use(authenticate);
 router.get('/', authorize('Super Admin'), activityController.getActivity);
 router.get('/summary', authorize('Super Admin'), activityController.getActivitySummary);
+router.get('/time-by-audit', authorize('Super Admin'), activityController.getTimeByAudit);
 
 export default router;

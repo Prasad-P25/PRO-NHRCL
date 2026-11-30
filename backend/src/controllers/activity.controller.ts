@@ -23,13 +23,21 @@ export class ActivityController {
         SELECT
           u.id,
           u.name,
-          MAX(e.changed_at) AS last_active,
+          GREATEST(MAX(e.changed_at),
+                   (SELECT MAX(ws.ended_at) FROM audit_work_sessions ws WHERE ws.user_id = u.id)) AS last_active,
           -- distinct checkpoints touched (not total saves): a checkpoint-in-an-audit
           -- is one response_id, so COUNT(DISTINCT response_id) = unique checkpoints.
           COUNT(DISTINCT e.response_id) FILTER (WHERE e.changed_at::date = CURRENT_DATE)               AS edits_today,
           COUNT(DISTINCT e.response_id) FILTER (WHERE e.changed_at >= date_trunc('week', CURRENT_DATE)) AS edits_week,
           (SELECT COUNT(*) FROM audits a
-             WHERE a.auditor_id = u.id AND a.status IN ('Draft', 'In Progress'))          AS audits_in_progress
+             WHERE a.auditor_id = u.id AND a.status IN ('Draft', 'In Progress'))          AS audits_in_progress,
+          -- Active time from work sessions (migration 022): first to last save of each session.
+          (SELECT COALESCE(SUM(EXTRACT(EPOCH FROM ws.ended_at - ws.started_at)), 0) / 3600.0
+             FROM audit_work_sessions ws
+            WHERE ws.user_id = u.id AND ws.started_at >= date_trunc('week', CURRENT_DATE))  AS hours_week,
+          (SELECT COALESCE(SUM(EXTRACT(EPOCH FROM ws.ended_at - ws.started_at)), 0) / 3600.0
+             FROM audit_work_sessions ws
+            WHERE ws.user_id = u.id AND ws.started_at >= date_trunc('month', CURRENT_DATE)) AS hours_month
         FROM users u
         JOIN roles r ON u.role_id = r.id
         LEFT JOIN audit_response_history e ON e.changed_by = u.id
@@ -47,6 +55,60 @@ export class ActivityController {
           editsToday: parseInt(r.edits_today, 10),
           editsWeek: parseInt(r.edits_week, 10),
           auditsInProgress: parseInt(r.audits_in_progress, 10),
+          hoursWeek: Math.round(Number(r.hours_week) * 10) / 10,
+          hoursMonth: Math.round(Number(r.hours_month) * 10) / 10,
+        })),
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  /**
+   * Time spent per audit, from work sessions (migration 022): active hours (first to last
+   * save of each session), sessions, working days and who worked on it. Optional filters:
+   * projectId, userId. Super Admin only (route).
+   */
+  getTimeByAudit = async (req: AuthRequest, res: Response, next: NextFunction) => {
+    try {
+      const projectId = req.query.projectId ? parseInt(String(req.query.projectId), 10) : null;
+      const userId = req.query.userId ? parseInt(String(req.query.userId), 10) : null;
+      const result = await db.query(
+        `SELECT a.id, a.audit_number, a.status, a.checklist_type, p.code AS package_code,
+                ps.code AS section_code, pr.name AS project_name,
+                COUNT(*) AS sessions,
+                SUM(EXTRACT(EPOCH FROM ws.ended_at - ws.started_at)) / 3600.0 AS hours,
+                COUNT(DISTINCT ws.started_at::date) AS days,
+                MIN(ws.started_at) AS first_at, MAX(ws.ended_at) AS last_at,
+                string_agg(DISTINCT u.name, ', ') AS people
+         FROM audit_work_sessions ws
+         JOIN audits a ON a.id = ws.audit_id
+         JOIN packages p ON p.id = a.package_id
+         LEFT JOIN project_sections ps ON ps.id = p.section_id
+         JOIN projects pr ON pr.id = p.project_id
+         JOIN users u ON u.id = ws.user_id
+         WHERE ($1::int IS NULL OR p.project_id = $1)
+           AND ($2::int IS NULL OR ws.user_id = $2)
+         GROUP BY a.id, p.code, ps.code, pr.name
+         ORDER BY MAX(ws.ended_at) DESC
+         LIMIT 200`,
+        [projectId, userId]
+      );
+      res.json({
+        success: true,
+        data: result.rows.map((r) => ({
+          auditId: r.id,
+          auditNumber: r.audit_number,
+          status: r.status,
+          checklistType: r.checklist_type,
+          packageCode: r.section_code ? `${r.section_code} / ${r.package_code}` : r.package_code,
+          projectName: r.project_name,
+          sessions: parseInt(r.sessions, 10),
+          hours: Math.round(Number(r.hours) * 10) / 10,
+          days: parseInt(r.days, 10),
+          firstAt: r.first_at,
+          lastAt: r.last_at,
+          people: r.people,
         })),
       });
     } catch (error) {

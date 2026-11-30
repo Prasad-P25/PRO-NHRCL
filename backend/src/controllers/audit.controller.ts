@@ -104,6 +104,33 @@ export const auditPeriodLabel = (a: any): string | null =>
     ? periodLabel({ frequency: a.period_frequency, index: a.period_index, year: a.period_year }, a.fy_start_month ?? 4)
     : null;
 
+/**
+ * Record time spent on an audit (audit_work_sessions, migration 022): a save within 30 min
+ * of the user's last save on the same audit extends that session; otherwise a new one starts.
+ * Best-effort: a failure is logged and never affects the save.
+ */
+export const touchWorkSession = async (userId: number, auditId: string | number, ip: string | null) => {
+  try {
+    const upd = await db.query(
+      `UPDATE audit_work_sessions SET ended_at = CURRENT_TIMESTAMP, saves = saves + 1
+       WHERE id = (SELECT id FROM audit_work_sessions
+                   WHERE user_id = $1 AND audit_id = $2 AND ended_at > CURRENT_TIMESTAMP - interval '30 minutes'
+                   ORDER BY ended_at DESC LIMIT 1)
+       RETURNING id`,
+      [userId, auditId]
+    );
+    if (upd.rows.length === 0) {
+      await db.query(
+        `INSERT INTO audit_work_sessions (user_id, audit_id, started_at, ended_at, saves, ip_address)
+         VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1, $3)`,
+        [userId, auditId, ip]
+      );
+    }
+  } catch (e) {
+    logger.warn(`touchWorkSession failed for audit ${auditId}: ${(e as Error).message}`);
+  }
+};
+
 export const generateAuditNumber = async (client: Queryable, packageCode: string, sectionCode?: string | null): Promise<string> => {
   const year = new Date().getFullYear();
   const prefix = sectionCode ? `AUD-${sectionCode}-${packageCode}-${year}-` : `AUD-${packageCode}-${year}-`;
@@ -1388,6 +1415,10 @@ export class AuditController {
       if (skippedCount > 0) {
         logger.warn(`saveAuditResponses: skipped ${skippedCount} response(s) for items not in audit ${id} (stale/deleted checkpoints)`);
       }
+
+      // Time tracking (migration 022): extend this user's open work session on the audit, or
+      // start a new one after 30 min idle. Best-effort — never fails the save.
+      await touchWorkSession(req.user!.id, id, req.ip || null);
 
       res.json({
         success: true,

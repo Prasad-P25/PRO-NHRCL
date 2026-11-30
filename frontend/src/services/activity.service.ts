@@ -34,6 +34,24 @@ export interface AuditorSummary {
   editsToday: number;
   editsWeek: number;
   auditsInProgress: number;
+  hoursWeek: number;   // active hours this week (work sessions, migration 022)
+  hoursMonth: number;  // active hours this month
+}
+
+// Time spent per audit, from work sessions.
+export interface AuditTime {
+  auditId: number;
+  auditNumber: string;
+  status: string;
+  checklistType: string;
+  packageCode: string;
+  projectName: string;
+  sessions: number;
+  hours: number;
+  days: number;
+  firstAt: string;
+  lastAt: string;
+  people: string;
 }
 
 export const activityService = {
@@ -44,6 +62,11 @@ export const activityService = {
 
   getSummary: async (): Promise<{ success: boolean; data: AuditorSummary[] }> => {
     const response = await api.get<{ success: boolean; data: AuditorSummary[] }>('/activity/summary');
+    return response.data;
+  },
+
+  getTimeByAudit: async (params?: { projectId?: number; userId?: number }): Promise<{ success: boolean; data: AuditTime[] }> => {
+    const response = await api.get<{ success: boolean; data: AuditTime[] }>('/activity/time-by-audit', { params });
     return response.data;
   },
 };

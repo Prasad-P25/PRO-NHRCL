@@ -353,6 +353,30 @@ export function AuditExecutionPage() {
     },
   });
 
+  // Items changed since the last successful save. Saves send ONLY these (a few answers)
+  // instead of the whole audit (~1,100) every 30 s — much lighter on site mobile data.
+  const dirtyIdsRef = useRef<Set<number>>(new Set());
+
+  // Answers to send: just the changed items, or every answered item when `all` is true
+  // (used once on submit as a safety net).
+  const buildPayload = (all: Record<number, LocalResponse>, onlyIds?: Set<number>): AuditResponseForm[] =>
+    Object.values(all)
+      .filter((r) => r.status !== null && (!onlyIds || onlyIds.has(r.auditItemId)))
+      .map((r) => ({
+        auditItemId: r.auditItemId,
+        status: r.status!,
+        observation: r.observation || undefined,
+        riskRating: r.riskRating || undefined,
+        capaRequired: r.capaRequired,
+        remarks: r.remarks || undefined,
+      }));
+
+  // After a successful save, clear only what was sent; edits made meanwhile stay queued.
+  const markSaved = (sentIds: Set<number>) => {
+    sentIds.forEach((id) => dirtyIdsRef.current.delete(id));
+    setHasUnsavedChanges(dirtyIdsRef.current.size > 0);
+  };
+
   // Refs to hold current values for auto-save (avoids stale closure)
   const responsesRef = useRef(responses);
   const hasUnsavedChangesRef = useRef(hasUnsavedChanges);
@@ -378,23 +402,17 @@ export function AuditExecutionPage() {
 
     const autoSaveInterval = setInterval(() => {
       if (hasUnsavedChangesRef.current && !isSavingRef.current) {
-        const currentResponses = responsesRef.current;
-        const responsesToSave: AuditResponseForm[] = Object.values(currentResponses)
-          .filter((r) => r.status !== null)
-          .map((r) => ({
-            auditItemId: r.auditItemId,
-            status: r.status!,
-            observation: r.observation || undefined,
-            riskRating: r.riskRating || undefined,
-            capaRequired: r.capaRequired,
-            remarks: r.remarks || undefined,
-          }));
+        const sentIds = new Set(dirtyIdsRef.current);
+        const responsesToSave = buildPayload(responsesRef.current, sentIds);
 
-        if (responsesToSave.length > 0) {
+        if (responsesToSave.length === 0) {
+          // Only unanswered items changed (e.g. a note typed before choosing a status).
+          markSaved(sentIds);
+        } else {
           setIsSaving(true);
           saveMutation.mutateAsync(responsesToSave)
             .then(() => {
-              setHasUnsavedChanges(false);
+              markSaved(sentIds);
             })
             .catch((err) => {
               console.error('Auto-save failed:', err);
@@ -562,6 +580,7 @@ export function AuditExecutionPage() {
   };
 
   const updateResponse = (itemId: number, updates: Partial<LocalResponse>) => {
+    dirtyIdsRef.current.add(itemId);
     setResponses((prev) => ({
       ...prev,
       [itemId]: {
@@ -687,6 +706,7 @@ export function AuditExecutionPage() {
       // Drop any local response for the now-deleted checkpoint so auto-save stops
       // trying to persist a phantom row (its item no longer exists → the save
       // would otherwise keep sending a stale auditItemId).
+      dirtyIdsRef.current.delete(item.id);
       setResponses((prev) => {
         if (!(item.id in prev)) return prev;
         const next = { ...prev };
@@ -700,22 +720,17 @@ export function AuditExecutionPage() {
     }
   };
 
-  const handleSave = async () => {
+  const handleSave = async (all = false) => {
+    const sentIds = new Set(dirtyIdsRef.current);
+    const responsesToSave = buildPayload(responses, all ? undefined : sentIds);
+    if (responsesToSave.length === 0) {
+      markSaved(sentIds);
+      return;
+    }
     setIsSaving(true);
-    const responsesToSave: AuditResponseForm[] = Object.values(responses)
-      .filter((r) => r.status !== null)
-      .map((r) => ({
-        auditItemId: r.auditItemId,
-        status: r.status!,
-        observation: r.observation || undefined,
-        riskRating: r.riskRating || undefined,
-        capaRequired: r.capaRequired,
-        remarks: r.remarks || undefined,
-      }));
-
     try {
       await saveMutation.mutateAsync(responsesToSave);
-      setHasUnsavedChanges(false);
+      markSaved(sentIds);
     } finally {
       setIsSaving(false);
     }
@@ -740,7 +755,8 @@ export function AuditExecutionPage() {
     // instead of letting the rejection escape unhandled (which silently
     // skipped the submit).
     try {
-      await handleSave();
+      // Safety net: send every answer once before submitting.
+      await handleSave(true);
     } catch (err: any) {
       toast({
         title: 'Save failed',
@@ -1203,7 +1219,7 @@ export function AuditExecutionPage() {
           </Button>
           {(auditData.status === 'Draft' || auditData.status === 'In Progress') && (
             <>
-              <Button variant="outline" className="hidden sm:flex" onClick={handleSave} disabled={isSaving || saveMutation.isPending}>
+              <Button variant="outline" className="hidden sm:flex" onClick={() => handleSave()} disabled={isSaving || saveMutation.isPending}>
                 {isSaving || saveMutation.isPending ? (
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                 ) : (
@@ -2314,7 +2330,7 @@ export function AuditExecutionPage() {
           scrolling back to the top. Phones only (sm:hidden). */}
       {(auditData.status === 'Draft' || auditData.status === 'In Progress') && (
         <div className="fixed inset-x-0 bottom-0 z-40 flex gap-2 border-t bg-background/95 p-3 backdrop-blur sm:hidden">
-          <Button variant="outline" className="flex-1" onClick={handleSave} disabled={isSaving || saveMutation.isPending}>
+          <Button variant="outline" className="flex-1" onClick={() => handleSave()} disabled={isSaving || saveMutation.isPending}>
             {isSaving || saveMutation.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
             Save
           </Button>

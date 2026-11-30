@@ -87,6 +87,17 @@ export function ActivityLogPage() {
     },
   });
 
+  // Time spent per audit (work sessions) — follows the user + project filters.
+  const { data: timeData } = useQuery({
+    queryKey: ['activity-time', userId, projectId],
+    queryFn: () =>
+      activityService.getTimeByAudit({
+        userId: userId !== 'all' ? parseInt(userId) : undefined,
+        projectId: projectId !== 'all' ? parseInt(projectId) : undefined,
+      }),
+  });
+  const hrs = (h: number) => (h < 0.1 ? '<0.1h' : `${h}h`);
+
   const { data, isLoading } = useQuery({
     queryKey: ['activity', page, userId, action, projectId, packageId, from, to],
     queryFn: () =>
@@ -160,10 +171,61 @@ export function ActivityLogPage() {
                     <span className="text-muted-foreground">this week</span>
                   </span>
                 </div>
+                <div className="mt-1 text-xs text-muted-foreground">
+                  Time worked: <span className="font-semibold text-foreground">{hrs(a.hoursWeek)}</span> this week ·{' '}
+                  <span className="font-semibold text-foreground">{hrs(a.hoursMonth)}</span> this month
+                </div>
               </button>
             );
           })}
         </div>
+      )}
+
+      {/* Time spent per audit — from work sessions (saves less than 30 min apart) */}
+      {timeData?.data && timeData.data.length > 0 && (
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-base">Time spent per audit</CardTitle>
+            <p className="text-xs text-muted-foreground">
+              Active time = first to last save of each work session (a gap over 30 minutes starts a new session).
+              {userId !== 'all' ? ' Showing the selected auditor only.' : ''}
+            </p>
+          </CardHeader>
+          <CardContent>
+            <div className="max-h-80 overflow-y-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Audit</TableHead>
+                    <TableHead>Package</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead className="text-right">Time</TableHead>
+                    <TableHead className="text-right">Sessions</TableHead>
+                    <TableHead className="text-right">Days</TableHead>
+                    <TableHead>Worked by</TableHead>
+                    <TableHead>Last worked</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {timeData.data.map((t) => (
+                    <TableRow key={t.auditId}>
+                      <TableCell className="font-medium">{t.auditNumber}</TableCell>
+                      <TableCell>{t.packageCode}</TableCell>
+                      <TableCell><Badge variant="outline">{t.status}</Badge></TableCell>
+                      <TableCell className="text-right font-semibold">{hrs(t.hours)}</TableCell>
+                      <TableCell className="text-right">{t.sessions}</TableCell>
+                      <TableCell className="text-right">{t.days}</TableCell>
+                      <TableCell className="text-sm">{t.people}</TableCell>
+                      <TableCell className="text-sm text-muted-foreground">
+                        {formatDate(new Date(t.lastAt), 'dd MMM yyyy HH:mm')}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          </CardContent>
+        </Card>
       )}
 
       {/* Filters */}
