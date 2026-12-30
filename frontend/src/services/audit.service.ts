@@ -270,24 +270,6 @@ export const auditService = {
     window.URL.revokeObjectURL(url);
   },
 
-  // Export Compliance Report — only the Compliant items (counterpart of the NC report)
-  exportComplianceReport: async (auditId: number): Promise<void> => {
-    const response = await api.get(`/audits/${auditId}/export-compliance-report`, { responseType: 'blob' });
-    if (!response.data || response.data.size === 0) throw new Error('Empty response received');
-    const blob = new Blob([response.data], {
-      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    });
-    const url = window.URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    const match = String(response.headers['content-disposition'] || '').match(/filename="(.+)"/);
-    link.setAttribute('download', match ? match[1] : `Compliance-Report-${auditId}.docx`);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.URL.revokeObjectURL(url);
-  },
-
   // Export NC Observations Report (Professional format with photos)
   exportNCReport: async (auditId: number): Promise<void> => {
     try {
