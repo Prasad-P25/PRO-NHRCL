@@ -1699,7 +1699,7 @@ export class AuditController {
    * list, an overall conclusion, and an auditor + auditee sign-off. `audit` is the
    * already-fetched row (with package_code/name + auditor_name).
    */
-  private buildIsoWordReport = async (audit: any, id: string, res: Response) => {
+  private buildIsoWordReport = async (audit: any, id: string, res: Response, onlyStatus: 'NC' | 'C' | null = null) => {
     const ctRes = await db.query(`SELECT name FROM checklist_types WHERE code = $1`, [audit.checklist_type]);
     const standardName = ctRes.rows[0]?.name || audit.checklist_type;
 
@@ -1778,7 +1778,12 @@ export class AuditController {
     const info = (label: string, value?: string) => new Paragraph({ spacing: { after: 60 }, children: [new TextRun({ text: label + ': ', bold: true }), new TextRun({ text: value && String(value).trim() ? String(value) : '—' })] });
 
     // ----- Title + audit-plan header -----
-    kids.push(new Paragraph({ text: `${standardName} — Audit Report`, heading: HeadingLevel.HEADING_1, alignment: AlignmentType.CENTER, spacing: { after: 200 } }));
+    kids.push(new Paragraph({ text: `${standardName} — Audit Report`, heading: HeadingLevel.HEADING_1, alignment: AlignmentType.CENTER, spacing: { after: onlyStatus ? 60 : 200 } }));
+    if (onlyStatus) {
+      kids.push(new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 200 }, children: [new TextRun({
+        text: onlyStatus === 'NC' ? 'Nonconformities only' : 'Conforming items only',
+        bold: true, size: 24, color: onlyStatus === 'NC' ? 'C00000' : '008000' })] }));
+    }
     kids.push(
       info('Audit Number', audit.audit_number),
       info('Standard / Criteria', audit.audit_criteria || standardName),
@@ -1830,11 +1835,13 @@ export class AuditController {
     kids.push(new Table({ width: { size: 100, type: WidthType.PERCENTAGE }, rows: clauseRows }));
 
     // ----- Detailed checklist by clause -----
-    kids.push(H('Detailed Checklist by Clause'));
+    kids.push(H('Detailed Checklist by Clause' + (onlyStatus === 'NC' ? ' (Nonconformities only)' : onlyStatus === 'C' ? ' (Conforming only)' : '')));
     for (const g of groups) {
+      const shownRows = onlyStatus ? g.rows.filter((r: any) => r.status === onlyStatus) : g.rows;
+      if (shownRows.length === 0) continue;
       kids.push(new Paragraph({ spacing: { before: 240, after: 80 }, keepNext: true, children: [new TextRun({ text: `${g.code}. ${g.name}`, bold: true, size: 24, color: '1F4E79' })] }));
       const header = new TableRow({ tableHeader: true, children: [hCell('S.No', 5), hCell('Clause', 10), hCell('Audit Question', 34), hCell('Objective Evidence', 20), hCell('Status', 11), hCell('Observation / Remarks', 20)] });
-      const trows = g.rows.map((r: any, idx: number) => {
+      const trows = shownRows.map((r: any, idx: number) => {
         const meta = isoMeta[r.status] || { label: r.status || '-', color: '000000' };
         const shade = idx % 2 === 0 ? 'FFFFFF' : 'F5F5F5';
         const c = (children: Paragraph[]) => new TableCell({ shading: { fill: shade }, verticalAlign: VerticalAlign.TOP, children });
@@ -1851,10 +1858,12 @@ export class AuditController {
       kids.push(new Table({ width: { size: 100, type: WidthType.PERCENTAGE }, rows: [header, ...trows] }));
     }
 
-    // ----- Nonconformities (with evidence + severity) -----
-    kids.push(H('Nonconformities'));
+    // ----- Nonconformities (with evidence + severity) — left out of "Conforming only" -----
     const ncRows = rows.filter((r: any) => r.status === 'NC');
-    if (ncRows.length === 0) {
+    if (onlyStatus !== 'C') kids.push(H('Nonconformities'));
+    if (onlyStatus === 'C') {
+      // no NC section
+    } else if (ncRows.length === 0) {
       kids.push(new Paragraph({ children: [new TextRun({ text: 'No nonconformities were raised.', italics: true })] }));
     } else {
       const header = new TableRow({ tableHeader: true, children: [hCell('S.No', 5), hCell('Clause & Requirement', 33), hCell('Nonconformity (Observation)', 30), hCell('Severity', 10), hCell('Evidence', 22)] });
@@ -1869,9 +1878,12 @@ export class AuditController {
     }
 
     // ----- Opportunities for Improvement -----
-    kids.push(H('Opportunities for Improvement'));
+    // (only in the full/mix report)
     const ofiRows = rows.filter((r: any) => r.status === 'OFI');
-    if (ofiRows.length === 0) {
+    if (!onlyStatus) kids.push(H('Opportunities for Improvement'));
+    if (onlyStatus) {
+      // filtered report — no OFI list
+    } else if (ofiRows.length === 0) {
       kids.push(new Paragraph({ children: [new TextRun({ text: 'No opportunities for improvement were noted.', italics: true })] }));
     } else {
       ofiRows.forEach((r: any, idx: number) => {
@@ -1903,7 +1915,7 @@ export class AuditController {
 
     const doc = new Document({ sections: [{ properties: {}, children: kids }] });
     const buffer = await Packer.toBuffer(doc);
-    const fileName = `${audit.audit_number}-Quality-Report.docx`;
+    const fileName = `${audit.audit_number}-Quality-Report${onlyStatus === 'NC' ? '-NC-only' : onlyStatus === 'C' ? '-C-only' : ''}.docx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
     res.send(buffer);
@@ -1937,10 +1949,15 @@ export class AuditController {
 
       const audit = auditResult.rows[0];
 
+      // ?only=nc | c → list only Non-Compliant or only Compliant items. The summary
+      // tables still show the full audit; only the item lists are filtered. Default = mix.
+      const only = String(req.query.only || '').toLowerCase();
+      const onlyStatus: 'NC' | 'C' | null = only === 'nc' ? 'NC' : only === 'c' ? 'C' : null;
+
       // ISO / Quality audits get a dedicated report (ISO 19011 style: audit-plan
       // header, conformance summary, findings by clause, OFIs, conclusion, sign-off).
       if ((audit.checklist_type || 'EHS') !== 'EHS') {
-        return await this.buildIsoWordReport(audit, id, res);
+        return await this.buildIsoWordReport(audit, id, res, onlyStatus);
       }
 
       // Get NC responses with evidence
@@ -1979,9 +1996,21 @@ export class AuditController {
           text: 'EHS AUDIT REPORT',
           heading: HeadingLevel.HEADING_1,
           alignment: AlignmentType.CENTER,
-          spacing: { after: 200 },
+          spacing: { after: onlyStatus ? 60 : 200 },
         })
       );
+      if (onlyStatus) {
+        docChildren.push(
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 200 },
+            children: [new TextRun({
+              text: onlyStatus === 'NC' ? 'Non-Compliant items only' : 'Compliant items only',
+              bold: true, size: 24, color: onlyStatus === 'NC' ? 'C00000' : '008000',
+            })],
+          })
+        );
+      }
 
       // Audit info
       docChildren.push(
@@ -2051,6 +2080,7 @@ export class AuditController {
       const compressedImages = new Map<string, { data: Buffer; width: number; height: number }>();
       const evidencePaths = new Set<string>();
       for (const r of allResponses.rows) {
+        if (onlyStatus && r.status !== onlyStatus) continue; // photos of hidden items aren't needed
         for (const ev of (r.evidence || [])) {
           if (ev.filePath && ev.fileType && ev.fileType.startsWith('image/')) {
             evidencePaths.add(ev.filePath);
@@ -2198,7 +2228,8 @@ export class AuditController {
         // ---------- Detailed checklist, one section per category ----------
         docChildren.push(
           new Paragraph({
-            text: 'Detailed Checklist by Category',
+            text: 'Detailed Checklist by Category' +
+              (onlyStatus === 'NC' ? ' (Non-Compliant only)' : onlyStatus === 'C' ? ' (Compliant only)' : ''),
             heading: HeadingLevel.HEADING_2,
             spacing: { before: 400, after: 100 },
           })
@@ -2206,6 +2237,8 @@ export class AuditController {
 
         for (const g of categoryGroups) {
           const s = countStatuses(g.rows);
+          const shownRows = onlyStatus ? g.rows.filter((r: any) => r.status === onlyStatus) : g.rows;
+          if (shownRows.length === 0) continue;
 
           docChildren.push(
             new Paragraph({
@@ -2229,7 +2262,7 @@ export class AuditController {
             ],
           });
 
-          const rows = g.rows.map((r: any, idx: number) => {
+          const rows = shownRows.map((r: any, idx: number) => {
             const meta = statusMeta[r.status] || { label: r.status || '-', color: '000000' };
             const shading = idx % 2 === 0 ? 'FFFFFF' : 'F5F5F5';
             const cell = (children: Paragraph[]) =>
@@ -2267,14 +2300,17 @@ export class AuditController {
         );
       }
 
-      // NC Observations heading
-      docChildren.push(
-        new Paragraph({
-          text: 'Non-Compliance Observations',
-          heading: HeadingLevel.HEADING_2,
-          spacing: { before: 200, after: 200 },
-        })
-      );
+      // NC Observations section (left out of the "Compliant only" report)
+      const showNcSection = onlyStatus !== 'C';
+      if (showNcSection) {
+        docChildren.push(
+          new Paragraph({
+            text: 'Non-Compliance Observations',
+            heading: HeadingLevel.HEADING_2,
+            spacing: { before: 200, after: 200 },
+          })
+        );
+      }
 
       // Table header row
       const headerRow = new TableRow({
@@ -2317,7 +2353,7 @@ export class AuditController {
       const dataRows: TableRow[] = [];
       let serialNo = 1;
 
-      for (const response of ncResponses.rows) {
+      for (const response of showNcSection ? ncResponses.rows : []) {
         const evidence = response.evidence || [];
         const photoChildren: any[] = [];
 
@@ -2408,7 +2444,9 @@ export class AuditController {
       }
 
       // Create table
-      if (dataRows.length > 0) {
+      if (!showNcSection) {
+        // "Compliant only" report — no NC section
+      } else if (dataRows.length > 0) {
         const table = new Table({
           width: { size: 100, type: WidthType.PERCENTAGE },
           rows: [headerRow, ...dataRows],
@@ -2477,7 +2515,7 @@ export class AuditController {
       const buffer = await Packer.toBuffer(doc);
 
       // Send response
-      const fileName = `${audit.audit_number}-Report.docx`;
+      const fileName = `${audit.audit_number}-Report${onlyStatus === 'NC' ? '-NC-only' : onlyStatus === 'C' ? '-C-only' : ''}.docx`;
       res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
       res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
       res.send(buffer);

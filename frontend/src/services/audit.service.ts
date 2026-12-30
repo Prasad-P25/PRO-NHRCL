@@ -208,11 +208,13 @@ export const auditService = {
     return response.data;
   },
 
-  // Export audit to Word document
-  exportToWord: async (auditId: number): Promise<void> => {
+  // Export audit to Word document. only: 'nc' = Non-Compliant items only, 'c' = Compliant
+  // items only, omitted = mix (all items).
+  exportToWord: async (auditId: number, only?: 'nc' | 'c'): Promise<void> => {
     try {
       const response = await api.get(`/audits/${auditId}/export-word`, {
         responseType: 'blob',
+        params: only ? { only } : undefined,
       });
 
       // Check if we got a valid response

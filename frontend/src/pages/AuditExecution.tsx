@@ -38,6 +38,12 @@ import {
 import { useAuthStore } from '@/store/authStore';
 import { toast } from '@/hooks/use-toast';
 import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -768,10 +774,10 @@ export function AuditExecutionPage() {
     submitMutation.mutate();
   };
 
-  const handleExportWord = async () => {
+  const handleExportWord = async (only?: 'nc' | 'c') => {
     setIsExporting(true);
     try {
-      await auditService.exportToWord(auditId);
+      await auditService.exportToWord(auditId, only);
     } catch (error) {
       console.error('Export failed:', error);
       alert('Failed to export audit. Please try again.');
@@ -1193,14 +1199,30 @@ export function AuditExecutionPage() {
             <Printer className="mr-2 h-4 w-4" />
             Print
           </Button>
-          <Button variant="outline" className="w-full sm:w-auto" onClick={handleExportWord} disabled={isExporting}>
-            {isExporting ? (
-              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-            ) : (
-              <FileDown className="mr-2 h-4 w-4" />
-            )}
-            Word
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" className="w-full sm:w-auto" disabled={isExporting}>
+                {isExporting ? (
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                ) : (
+                  <FileDown className="mr-2 h-4 w-4" />
+                )}
+                Word
+                <ChevronDown className="ml-1 h-4 w-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onClick={() => handleExportWord()}>
+                Mix ({isISO ? 'Conforming + NC' : 'C + NC'})
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => handleExportWord('nc')} className="text-red-600 focus:text-red-600">
+                Only NC
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => handleExportWord('c')} className="text-green-700 focus:text-green-700">
+                Only {isISO ? 'Conforming' : 'C'}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <Button variant="outline" className="w-full sm:w-auto" onClick={handleExportNCExcel} disabled={isExportingXlPhotos}>
             {isExportingXlPhotos ? (
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
