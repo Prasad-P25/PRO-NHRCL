@@ -156,6 +156,7 @@ export function AuditExecutionPage() {
   const [isDragOver, setIsDragOver] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [isExportingNC, setIsExportingNC] = useState(false);
+  const [isExportingCompliance, setIsExportingCompliance] = useState(false);
   const [isExportingXlPhotos, setIsExportingXlPhotos] = useState(false);
 
   // Add/edit custom checkpoint dialog state
@@ -792,6 +793,18 @@ export function AuditExecutionPage() {
     }
   };
 
+  const handleExportComplianceReport = async () => {
+    setIsExportingCompliance(true);
+    try {
+      await auditService.exportComplianceReport(auditId);
+    } catch (error) {
+      console.error('Compliance Report export failed:', error);
+      alert('Failed to export compliance report. Please try again.');
+    } finally {
+      setIsExportingCompliance(false);
+    }
+  };
+
   const handleExportNCExcel = async () => {
     setIsExportingXlPhotos(true);
     try {
@@ -1216,6 +1229,14 @@ export function AuditExecutionPage() {
               <AlertTriangle className="mr-2 h-4 w-4" />
             )}
             NC Report
+          </Button>
+          <Button variant="default" className="w-full sm:w-auto bg-green-600 hover:bg-green-700" onClick={handleExportComplianceReport} disabled={isExportingCompliance}>
+            {isExportingCompliance ? (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            ) : (
+              <CheckCircle2 className="mr-2 h-4 w-4" />
+            )}
+            {isISO ? 'Conformity Report' : 'Compliance Report'}
           </Button>
           {(auditData.status === 'Draft' || auditData.status === 'In Progress') && (
             <>

@@ -70,6 +70,9 @@ router.get('/:id/close-out-report', followupController.exportCloseOutReport);
 router.get('/:id/export-word', auditController.exportToWord);
 
 router.get('/:id/export-nc-report', auditController.exportNCReport);
+
+// Compliance report — only the Compliant items (counterpart of the NC report)
+router.get('/:id/export-compliance-report', auditController.exportComplianceReport);
 router.get('/:id/export-nc-excel', auditController.exportNCExcel);
 
 router.put('/:id', authorize(...auditWriteRoles), auditController.updateAudit);
