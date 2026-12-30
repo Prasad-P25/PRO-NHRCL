@@ -3404,10 +3404,10 @@ export class AuditController {
       ws.columns = [
         { header: 'S. No', key: 'sno', width: 6 },
         { header: 'Reference Clause No.', key: 'ref', width: 30 },
+        { header: 'Recommendation', key: 'rec', width: 34 },
         { header: 'Observations', key: 'obs', width: 34 },
         { header: 'Evidence Photos', key: 'photo', width: 24 },
         { header: 'Risk Level', key: 'risk', width: 9 },
-        { header: 'Recommendation', key: 'rec', width: 34 },
         { header: 'Evidence Photos & Remarks', key: 'remarks', width: 26 },
         { header: 'Follow up 1 Date', key: 'fu1d', width: 14 },
         { header: 'Follow up 1 Open/close', key: 'fu1o', width: 16 },
@@ -3423,7 +3423,8 @@ export class AuditController {
         cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
       });
 
-      const PHOTO_COL = 3; // 0-based index of "Evidence Photos"
+      // Look columns up by key so reordering the columns above never misplaces photos/colours.
+      const PHOTO_COL = ws.getColumn('photo').number - 1; // 0-based index of "Evidence Photos"
       let sno = 1;
       for (const r of ncResponses.rows) {
         const isP1 = ['P1', 'Critical', 'High'].includes(r.risk_rating);
@@ -3437,7 +3438,7 @@ export class AuditController {
           remarks: r.remarks ? `Remarks: ${r.remarks}` : '',
         });
         row.alignment = { vertical: 'top', wrapText: true };
-        const riskCell = row.getCell(5);
+        const riskCell = row.getCell('risk');
         riskCell.font = { bold: true, color: { argb: isP1 ? 'FFFF0000' : 'FFFF8C00' } };
         riskCell.alignment = { vertical: 'middle', horizontal: 'center' };
 
@@ -3460,8 +3461,8 @@ export class AuditController {
             yPx += s.h + 4;
           }
         } else {
-          row.getCell(4).value = 'No photo';
-          row.getCell(4).font = { italic: true, color: { argb: 'FF888888' } };
+          row.getCell('photo').value = 'No photo';
+          row.getCell('photo').font = { italic: true, color: { argb: 'FF888888' } };
         }
         row.height = rowPx * 0.75; // px → points
         sno++;
