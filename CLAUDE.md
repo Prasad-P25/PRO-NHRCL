@@ -197,7 +197,7 @@ All routes under `/api/v1/`. Health check at `/health`.
 | **audits** | CRUD, POST /:id/submit, /:id/approve, /:id/reject |
 | | GET/POST /:id/responses, GET /:id/history |
 | | GET/POST /:id/comments, GET/POST /:id/attachments |
-| | GET /:id/export-word, /:id/export-nc-report, /:id/export-nc-excel |
+| | GET /:id/export-word (?only=nc|c = Only NC / Only C; default mix), /:id/export-nc-report, /:id/export-nc-excel |
 | | POST /responses/:id/evidence |
 | **audit-categories** | CRUD categories, sections, items |
 | **capa** | CRUD, GET /analytics, POST /:id/close; client rectification (/my-corrections, /:id/rectification-evidence, /:id/submit-rectification, /review-queue, /:id/review) |
@@ -274,8 +274,8 @@ Draft → In Progress → Pending Review → Approved (locked)
 ### NC / Audit Findings report (`exportNCReport`, `GET /audits/:id/export-nc-report`)
 Titled **"Annexure - Audit Findings"**, **A3 landscape** (297×420mm portrait dims + LANDSCAPE;
 A3 is the largest practical print size). Downloads as `Audit-Findings-<audit#>-<month>.docx`.
-Columns (matches the client's template): **S.No · Reference Clause No. · Observations · Evidence
-Photos · Risk Level · Recommendation · Evidence Photos & Remarks · Follow up 1 (Date|Open/close)
+Columns (Recommendation moved to 3rd at management's request, 2026-12-30; Word AND Excel): **S.No ·
+Reference Clause No. · Recommendation · Observations · Evidence Photos · Risk Level · Evidence Photos & Remarks · Follow up 1 (Date|Open/close)
 · Follow up 2 (Date|Open/close) · Remark**. Field mapping:
 - **Reference Clause No.** = `category_name` (bold) + `Reference: <standard_reference>`.
 - **Observations** = `observation` (the finding; "—" when blank).

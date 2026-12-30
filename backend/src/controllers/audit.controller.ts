@@ -2822,10 +2822,10 @@ export class AuditController {
           children: [
             hCell('S. No', 3, { rowSpan: 2 }),
             hCell('Reference Clause No.', 15, { rowSpan: 2 }),
+            hCell('Recommendation', 16, { rowSpan: 2 }),
             hCell('Observations', 16, { rowSpan: 2 }),
             hCell('Evidence Photos', 12, { rowSpan: 2 }),
             hCell('Risk Level', 4, { rowSpan: 2 }),
-            hCell('Recommendation', 16, { rowSpan: 2 }),
             hCell('Evidence Photos & Remarks', 12, { rowSpan: 2 }),
             hCell('Follow up 1', 8, { columnSpan: 2 }),
             hCell('Follow up 2', 8, { columnSpan: 2 }),
@@ -2966,8 +2966,8 @@ export class AuditController {
         // Alternate row background for better readability
         const rowShading = serialNo % 2 === 0 ? 'F5F5F5' : 'FFFFFF';
 
-        // Create data row — columns: S.No | Reference Clause No. | Observations |
-        // Evidence Photos | Risk Level | Recommendation | Evidence Photos & Remarks
+        // Create data row — columns: S.No | Reference Clause No. | Recommendation |
+        // Observations | Evidence Photos | Risk Level | Evidence Photos & Remarks
         // | Follow up 1 (Date|Open/close) | Follow up 2 (Date|Open/close) | Remark
         const cell = (children: Paragraph[], valign: typeof VerticalAlign.TOP | typeof VerticalAlign.CENTER = VerticalAlign.TOP) =>
           new TableCell({
@@ -2981,14 +2981,14 @@ export class AuditController {
             cell([new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: String(serialNo), bold: true, size: 22 })] })], VerticalAlign.CENTER),
             // Reference Clause No.
             cell(refClauseChildren),
+            // Recommendation (moved next to the clause at management's request)
+            cell(recommendationChildren),
             // Observations
             cell(observationChildren),
             // Evidence Photos
             cell(leftPhotos, VerticalAlign.CENTER),
             // Risk Level
             cell([new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: riskLevelText, bold: true, color: riskColor, size: 24 })] })], VerticalAlign.CENTER),
-            // Recommendation
-            cell(recommendationChildren),
             // Evidence Photos & Remarks
             cell(remarksChildren.length > 0 ? remarksChildren : [
               new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: '-', color: '666666' })] }),
